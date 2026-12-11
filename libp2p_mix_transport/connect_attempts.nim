@@ -47,8 +47,8 @@ proc activeAttemptCount*[K, G, T](
 proc activeAttemptCount*[K, G, T](
     coordinator: ConnectAttemptCoordinator[K, G, T], group: G
 ): int =
-  coordinator.groups.withValue(group, keys):
-    return sets.len(keys[])
+  coordinator.groups.withValue(group, groupKeys):
+    return sets.len(groupKeys[])
   0
 
 proc releaseLock[K, G, T](coordinator: ConnectAttemptCoordinator[K, G, T]) =
@@ -64,15 +64,15 @@ proc removeAttemptLocked[K, G, T](
     attempt: ConnectAttempt[T],
 ) =
   var removed = false
-  coordinator.attempts.withValue(key, current):
-    if current[] == attempt:
+  coordinator.attempts.withValue(key, currentAttempt):
+    if currentAttempt[] == attempt:
       coordinator.attempts.del(key)
       removed = true
   if removed:
     var groupEmpty = false
-    coordinator.groups.withValue(group, keys):
-      sets.excl(keys[], key)
-      groupEmpty = sets.len(keys[]) == 0
+    coordinator.groups.withValue(group, groupKeys):
+      sets.excl(groupKeys[], key)
+      groupEmpty = sets.len(groupKeys[]) == 0
     if groupEmpty:
       coordinator.groups.del(group)
 
@@ -82,22 +82,22 @@ proc supersedeGroupLocked[K, G, T](
     outcome: Result[T, string],
 ) =
   var siblingKeys: seq[K]
-  coordinator.groups.withValue(group, keys):
-    siblingKeys = newSeqOfCap[K](sets.len(keys[]))
-    for key in sets.items(keys[]):
+  coordinator.groups.withValue(group, groupKeys):
+    siblingKeys = newSeqOfCap[K](sets.len(groupKeys[]))
+    for key in sets.items(groupKeys[]):
       siblingKeys.add(key)
 
   for siblingKey in siblingKeys:
-    coordinator.attempts.withValue(siblingKey, sibling):
+    coordinator.attempts.withValue(siblingKey, siblingAttempt):
       let cancelledByCancelAll =
-        sibling[].cancelling and not sibling[].retryAfterCancellation
-      if not sibling[].outcome.finished and not cancelledByCancelAll:
-        sibling[].supersededOutcome = Opt.some(outcome)
-        sibling[].cancellationReason = "connection attempt superseded"
-        sibling[].retryAfterCancellation = true
-        if not sibling[].cancelling:
-          sibling[].cancelling = true
-          sibling[].task.cancelSoon()
+        siblingAttempt[].cancelling and not siblingAttempt[].retryAfterCancellation
+      if not siblingAttempt[].outcome.finished and not cancelledByCancelAll:
+        siblingAttempt[].supersededOutcome = Opt.some(outcome)
+        siblingAttempt[].cancellationReason = "connection attempt superseded"
+        siblingAttempt[].retryAfterCancellation = true
+        if not siblingAttempt[].cancelling:
+          siblingAttempt[].cancelling = true
+          siblingAttempt[].task.cancelSoon()
 
 proc finishAttempt[K, G, T](
     coordinator: ConnectAttemptCoordinator[K, G, T],
