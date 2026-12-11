@@ -32,8 +32,8 @@ suite "MixTransport streams":
           "could not add recipient session"
         )
 
-    initiatorSession.establish()
-    recipientSession.establish()
+    store.establish(initiatorSession).expect("could not establish initiator session")
+    store.establish(recipientSession).expect("could not establish recipient session")
 
     let
       firstInitiatorStream = initiatorSession.addOutboundStream("/test/1").expect(
@@ -69,7 +69,7 @@ suite "MixTransport streams":
       session = store.addInitiatorSession(randomPeerId(rng), randomPeerId(rng)).expect(
           "could not add initiator session"
         )
-    session.establish()
+    store.establish(session).expect("could not establish session")
     session.nextOutboundStreamId = Opt.some(StreamId.high)
 
     let finalStream = session.addOutboundStream("/test/final").expect(
@@ -91,8 +91,8 @@ suite "MixTransport streams":
           "could not add recipient session"
         )
 
-    initiatorSession.establish()
-    recipientSession.establish()
+    store.establish(initiatorSession).expect("could not establish initiator session")
+    store.establish(recipientSession).expect("could not establish recipient session")
 
     let
       streamOpenedByRecipient = initiatorSession.addInboundStream(2, "/test/1").expect(
@@ -123,7 +123,7 @@ suite "MixTransport streams":
 
     check session.addOutboundStream("/test/1").isErr
 
-    session.establish()
+    store.establish(session).expect("could not establish session")
     let stream = session.addOutboundStream("/test/1").expect("could not add stream")
 
     check:
@@ -142,7 +142,7 @@ suite "MixTransport streams":
           "could not add initiator session"
         )
 
-    session.establish()
+    store.establish(session).expect("could not establish session")
     let stream = session.addOutboundStream("/test/1").expect("could not add stream")
     stream.reject("test rejection")
     waitFor stream.waitUntilResolved()
@@ -158,7 +158,7 @@ suite "MixTransport streams":
       session = store.addRecipientSession(randomPeerId(rng)).expect(
           "could not add recipient session"
         )
-    session.establish()
+    store.establish(session).expect("could not establish session")
     let stream =
       session.addInboundStream(1, "/test/1").expect("could not add inbound stream")
 
@@ -191,7 +191,7 @@ suite "MixTransport streams":
       session = store.addRecipientSession(randomPeerId(rng)).expect(
           "could not add recipient session"
         )
-    session.establish()
+    store.establish(session).expect("could not establish session")
     let stream =
       session.addInboundStream(1, "/test/1").expect("could not add inbound stream")
 
@@ -217,7 +217,7 @@ suite "MixTransport streams":
       session = store.addRecipientSession(randomPeerId(rng)).expect(
           "could not add recipient session"
         )
-    session.establish()
+    store.establish(session).expect("could not establish session")
     let stream =
       session.addInboundStream(1, "/test/1").expect("could not add inbound stream")
     stream.nextOutboundSequence = SequenceNumber.high
@@ -233,7 +233,7 @@ suite "MixTransport streams":
       session = store.addRecipientSession(randomPeerId(rng)).expect(
           "could not add recipient session"
         )
-    session.establish()
+    store.establish(session).expect("could not establish session")
     let stream =
       session.addInboundStream(1, "/test/1").expect("could not add inbound stream")
     let
@@ -267,7 +267,7 @@ suite "MixTransport streams":
       session = store.addRecipientSession(randomPeerId(rng)).expect(
           "could not add recipient session"
         )
-    session.establish()
+    store.establish(session).expect("could not establish session")
     let stream =
       session.addInboundStream(1, "/test/1").expect("could not add inbound stream")
     let
@@ -293,7 +293,7 @@ suite "MixTransport streams":
       session = store.addRecipientSession(randomPeerId(rng)).expect(
           "could not add recipient session"
         )
-    session.establish()
+    store.establish(session).expect("could not establish session")
     let stream =
       session.addInboundStream(1, "/test/1").expect("could not add inbound stream")
 
@@ -326,7 +326,7 @@ suite "MixTransport streams":
       session = store.addRecipientSession(randomPeerId(rng)).expect(
           "could not add recipient session"
         )
-    session.establish()
+    store.establish(session).expect("could not establish session")
     let stream =
       session.addInboundStream(1, "/test/1").expect("could not add inbound stream")
 
@@ -349,7 +349,7 @@ suite "MixTransport streams":
       session = store.addRecipientSession(randomPeerId(rng)).expect(
           "could not add recipient session"
         )
-    session.establish()
+    store.establish(session).expect("could not establish session")
     let stream =
       session.addInboundStream(1, "/test/1").expect("could not add inbound stream")
 

@@ -23,7 +23,16 @@ proc establishedSession(role: SessionRole): TransportSession =
       store.addInitiatorSession(randomPeerId(rng), randomPeerId(rng)).get()
     else:
       store.addRecipientSession(randomPeerId(rng)).get()
-  result.establish()
+  store.establish(result).expect("could not establish test session")
+
+# Session establishment must go through SessionStore so initiator destination
+# slots cannot be bypassed.
+static:
+  doAssert not compiles(
+    block:
+      var s: TransportSession
+      s.establish()
+  )
 
 func remoteStreamId(role: SessionRole, position: int): StreamId =
   StreamId(position * 2 + (if role == SessionRole.Initiator: 2 else: 1))
@@ -457,7 +466,7 @@ suite "MixTransport sessions":
       session = store.addRecipientSession(randomPeerId(rng)).expect(
           "could not add recipient session"
         )
-    session.establish()
+    store.establish(session).expect("could not establish recipient session")
     let
       firstStream =
         session.addInboundStream(1, "/test/1").expect("could not add first stream")

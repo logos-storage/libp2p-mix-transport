@@ -206,12 +206,6 @@ proc addRecipientSession*(
 proc notifyEstablished*(session: TransportSession) =
   session.established.fire()
 
-proc establish*(session: TransportSession) =
-  trace "session established successfully",
-    sessionId = session.sessionId, role = session.role
-  session.state = SessionState.Established
-  session.established.fire()
-
 proc establish*(
     store: SessionStore, session: TransportSession, notify = true
 ): Result[void, string] =

@@ -80,12 +80,14 @@ proc supersedeGroupLocked[K, G, T](
     coordinator: ConnectAttemptCoordinator[K, G, T],
     group: G,
     outcome: Result[T, string],
+    excludeKey = Opt.none(K),
 ) =
   var siblingKeys: seq[K]
   coordinator.groups.withValue(group, groupKeys):
     siblingKeys = newSeqOfCap[K](sets.len(groupKeys[]))
     for key in sets.items(groupKeys[]):
-      siblingKeys.add(key)
+      if excludeKey.isNone or key != excludeKey.get():
+        siblingKeys.add(key)
 
   for siblingKey in siblingKeys:
     coordinator.attempts.withValue(siblingKey, siblingAttempt):
@@ -98,6 +100,18 @@ proc supersedeGroupLocked[K, G, T](
         if not siblingAttempt[].cancelling:
           siblingAttempt[].cancelling = true
           siblingAttempt[].task.cancelSoon()
+
+proc supersedeGroup*[K, G, T](
+    coordinator: ConnectAttemptCoordinator[K, G, T],
+    group: G,
+    outcome: Result[T, string],
+    excludeKey = Opt.none(K),
+) {.async: (raises: []).} =
+  await noCancel coordinator.lock.acquire()
+  try:
+    coordinator.supersedeGroupLocked(group, outcome, excludeKey)
+  finally:
+    coordinator.releaseLock()
 
 proc finishAttempt[K, G, T](
     coordinator: ConnectAttemptCoordinator[K, G, T],
