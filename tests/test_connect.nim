@@ -1215,11 +1215,15 @@ suite "connect behavior under multiple callers":
       await sleepAsync(10.milliseconds)
       check not retryingCall.finished
 
-      # Release cleanup so finishAttempt removes the worker and completes its
-      # outcome; immediately invoke cancelAll before retryingCall resumes so
-      # cancelAll observes zero active attempts.
+      # Release cleanup and wait until finishAttempt removes the worker while
+      # retryingCall is still pending, so cancelAll observes zero active
+      # attempts before retryingCall loops back under the lock.
       cleanupGate.fire()
-      await sleepAsync(0.milliseconds)
+      let deadline = Moment.now() + 1.seconds
+      while transport.connectAttempts.activeAttemptCount > 0 and Moment.now() < deadline:
+        await sleepAsync(0.milliseconds)
+      require transport.connectAttempts.activeAttemptCount == 0
+      require not retryingCall.finished
       await transport.connectAttempts.cancelAll("transport stopped")
 
       let retryResult = await retryingCall.wait(1.seconds)
@@ -2709,6 +2713,7 @@ suite "MixTransport concurrent address connect":
         recipientInvocations = newAsyncQueue[ProtocolInvocation]()
         recipientRequests = newAsyncQueue[seq[byte]]()
         keepRunning = newAsyncEvent()
+        initiatorEstablished = newAsyncEvent()
         recipientHandlerDone = newAsyncEvent()
       var
         initiatorEstablishedCount = 0
@@ -2729,17 +2734,25 @@ suite "MixTransport concurrent address connect":
         proc(event: SessionEvent): Future[void] {.async: (raises: [CancelledError]).} =
           if event.kind == SessionEventKind.Established:
             inc initiatorEstablishedCount
-            let reused = (await initiator.connect(event.peerId)).expect(
-                "re-entrant initiator connect inside Established handler"
-              )
-            doAssert reused.sessionId == event.sessionId
-            let stream = (await initiator.dial(event.peerId, TestCodec)).expect(
-                "re-entrant initiator dial inside Established handler"
-              )
+            initiatorEstablished.fire()
+            let reusedRes = await initiator.connect(event.peerId)
+            if reusedRes.isErr:
+              initiatorHandlerError = "re-entrant initiator connect: " & reusedRes.error
+              return
+            if reusedRes.get().sessionId != event.sessionId:
+              initiatorHandlerError = "re-entrant initiator sessionId mismatch"
+              return
+            let streamRes = await initiator.dial(event.peerId, TestCodec)
+            if streamRes.isErr:
+              initiatorHandlerError = "re-entrant initiator dial: " & streamRes.error
+              return
+            let stream = streamRes.get()
             try:
               await stream.writeLp(TestRequest)
               let reply = await stream.readLp(1024).wait(TestOperationTimeout)
-              doAssert reply == TestResponse.toBytes()
+              if reply != TestResponse.toBytes():
+                initiatorHandlerError = "unexpected initiator reply payload"
+                return
               await stream.close()
               initiatorReentrantOk = true
             except CancelledError as exc:
@@ -2752,24 +2765,40 @@ suite "MixTransport concurrent address connect":
         proc(event: SessionEvent): Future[void] {.async: (raises: [CancelledError]).} =
           if event.kind == SessionEventKind.Established:
             inc recipientEstablishedCount
-            let reused = (await recipient.connect(event.peerId)).expect(
-                "re-entrant recipient connect inside Established handler"
-              )
-            doAssert reused.sessionId == event.sessionId
-            let stream = (await recipient.dial(event.peerId, TestCodec)).expect(
-                "re-entrant recipient dial inside Established handler"
-              )
             try:
-              await stream.writeLp(TestRequest)
-              let reply = await stream.readLp(1024).wait(TestOperationTimeout)
-              doAssert reply == TestResponse.toBytes()
-              await stream.close()
-              recipientReentrantOk = true
-            except CancelledError as exc:
-              raise exc
-            except CatchableError as exc:
-              recipientHandlerError = exc.msg
-            recipientHandlerDone.fire()
+              # Exercise immediate re-entrant connect before waiting for the
+              # initiator to process ConnectAck; waiting before dial prevents
+              # an early recipient OpenStream from overtaking ConnectAck over Mix.
+              let reusedRes = await recipient.connect(event.peerId)
+              if reusedRes.isErr:
+                recipientHandlerError =
+                  "re-entrant recipient connect: " & reusedRes.error
+                return
+              if reusedRes.get().sessionId != event.sessionId:
+                recipientHandlerError = "re-entrant recipient sessionId mismatch"
+                return
+              if not (await initiatorEstablished.wait().withTimeout(TestOperationTimeout)):
+                recipientHandlerError = "timed out waiting for initiator Established"
+                return
+              let streamRes = await recipient.dial(event.peerId, TestCodec)
+              if streamRes.isErr:
+                recipientHandlerError = "re-entrant recipient dial: " & streamRes.error
+                return
+              let stream = streamRes.get()
+              try:
+                await stream.writeLp(TestRequest)
+                let reply = await stream.readLp(1024).wait(TestOperationTimeout)
+                if reply != TestResponse.toBytes():
+                  recipientHandlerError = "unexpected recipient reply payload"
+                  return
+                await stream.close()
+                recipientReentrantOk = true
+              except CancelledError as exc:
+                raise exc
+              except CatchableError as exc:
+                recipientHandlerError = exc.msg
+            finally:
+              recipientHandlerDone.fire()
       )
 
       for node in nodes:
@@ -3465,5 +3494,94 @@ suite "MixTransport concurrent address connect":
         sessionId in resetSessionIds
         recipientEvents.len == 0
         recipient.sessions.len == 0
+
+    waitFor run()
+
+  test "overlapping stop waits for Closed handlers while re-entrant stop returns":
+    proc run() {.async: (handleException: true).} =
+      let
+        nodes = createMixNodes(5)
+        initiatorMix = nodes[0]
+        recipientMix = nodes[^1]
+        initiator = newMixTransport(initiatorMix)
+        recipient = newMixTransport(recipientMix)
+        teardownEntered = newAsyncEvent()
+        releaseTeardown = newAsyncEvent()
+        closedHandlerEntered = newAsyncEvent()
+        releaseClosedHandler = newAsyncEvent()
+        originalDestSender = initiator.destinationSender
+      var
+        reentrantStopReturned = false
+        closedHandlerFinished = false
+
+      initiator.destinationSender = proc(
+          destination: PeerId, info: Opt[MixPubInfo], payload: sink seq[byte]
+      ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
+        let frame = MixTransportFrame.decode(payload).expect("decode outbound frame")
+        if frame.kind == FrameKind.ResetSession:
+          teardownEntered.fire()
+          await noCancel releaseTeardown.wait()
+        await originalDestSender(destination, info, move(payload))
+
+      initiator.addSessionEventHandler(
+        proc(event: SessionEvent): Future[void] {.async: (raises: [CancelledError]).} =
+          if event.kind == SessionEventKind.Closed:
+            closedHandlerEntered.fire()
+            await initiator.stop()
+            reentrantStopReturned = true
+            await releaseClosedHandler.wait()
+            closedHandlerFinished = true
+      )
+
+      for node in nodes:
+        await node.switch.start()
+        await node.start()
+      defer:
+        releaseTeardown.fire()
+        releaseClosedHandler.fire()
+        await initiator.stop()
+        await recipient.stop()
+        for node in nodes:
+          await node.stop()
+          await node.switch.stop()
+
+      (await initiator.start()).expect("start initiator")
+      (await recipient.start()).expect("start recipient")
+
+      discard (
+        await initiator.connect(recipientMix.switch.peerInfo.peerId).wait(
+          TestOperationTimeout
+        )
+      ).expect("connect before overlapping stop")
+
+      # Start first stop() and wait until it is paused inside teardown before
+      # Closed handlers run, then join with a second overlapping stop().
+      let stop1 = initiator.stop()
+      require await teardownEntered.wait().withTimeout(TestOperationTimeout)
+
+      let stop2 = initiator.stop()
+      await sleepAsync(20.milliseconds)
+      check:
+        not stop1.finished
+        not stop2.finished
+
+      # Release teardown so Closed handlers begin; re-entrant stop() inside the
+      # handler must return promptly while both outer stop() callers wait for
+      # the Closed handler to finish.
+      releaseTeardown.fire()
+      require await closedHandlerEntered.wait().withTimeout(TestOperationTimeout)
+      await sleepAsync(20.milliseconds)
+      check:
+        reentrantStopReturned
+        not closedHandlerFinished
+        not stop1.finished
+        not stop2.finished
+
+      releaseClosedHandler.fire()
+      require await stop1.withTimeout(TestOperationTimeout)
+      require await stop2.withTimeout(TestOperationTimeout)
+      check:
+        closedHandlerFinished
+        not initiator.started
 
     waitFor run()

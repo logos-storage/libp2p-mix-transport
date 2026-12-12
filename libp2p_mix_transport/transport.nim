@@ -99,6 +99,7 @@ type
     dataRetransmissionsEnabled: bool
     started: bool
     stopping: bool
+    stopTeardownFuture: Future[void].Raising([])
     stopFuture: Future[void].Raising([])
 
 func hash(candidate: CanonicalMixCandidate): Hash =
@@ -1803,8 +1804,8 @@ proc resetSession*(
 proc start*(
     self: MixTransport
 ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
-  while not self.stopFuture.isNil:
-    await self.stopFuture.join()
+  while not self.stopTeardownFuture.isNil:
+    await self.stopTeardownFuture.join()
   if self.started:
     return ok()
 
@@ -1829,62 +1830,72 @@ proc start*(
   ok()
 
 proc runStop(
-    self: MixTransport, stopDone: Future[void].Raising([])
+    self: MixTransport,
+    stopTeardownDone: Future[void].Raising([]),
+    stopDone: Future[void].Raising([]),
 ): Future[void] {.async: (raises: []).} =
   var sessions: seq[TransportSession]
   try:
-    await self.connectAttempts.cancelAll("MixTransport stopped during connection attempt")
+    try:
+      await self.connectAttempts.cancelAll("MixTransport stopped during connection attempt")
 
-    var resetTasks =
-      newSeqOfCap[Future[void].Raising([])](self.pendingResetTasks.len)
-    for task in self.pendingResetTasks.values:
-      resetTasks.add(task)
-    self.pendingResetTasks.clear()
-    for task in resetTasks:
-      await noCancel task.cancelAndWait()
+      var resetTasks =
+        newSeqOfCap[Future[void].Raising([])](self.pendingResetTasks.len)
+      for task in self.pendingResetTasks.values:
+        resetTasks.add(task)
+      self.pendingResetTasks.clear()
+      for task in resetTasks:
+        await noCancel task.cancelAndWait()
 
-    sessions = self.sessions.takeSessions()
-    for session in sessions:
-      session.markHandlersAborted()
-      let frame = MixTransportFrame(
-        version: MixTransportVersion,
-        sessionId: session.sessionId,
-        kind: FrameKind.ResetSession,
-      )
-      discard await noCancel self.sendTeardownFrame(session, frame)
-
-    self.mix.unregisterRawSurbReplyHandler()
-    self.mix.unregisterMixDeliveryHandler(MixTransportCodec)
-    var shutdownTasks = newSeqOfCap[Future[void]](sessions.len)
-    for session in sessions:
-      shutdownTasks.add(
-        self.removeAndShutdownSession(
-          session, waitForHandlers = false, publishClosed = false
+      sessions = self.sessions.takeSessions()
+      for session in sessions:
+        session.markHandlersAborted()
+        let frame = MixTransportFrame(
+          version: MixTransportVersion,
+          sessionId: session.sessionId,
+          kind: FrameKind.ResetSession,
         )
-      )
-    if shutdownTasks.len > 0:
-      checkFutures(await noCancel allFinished(shutdownTasks))
-    self.addressDestinations.clear()
-    self.sessionAttemptKeys.clear()
-    self.earlyResetSessions.clear()
-    self.replyCredentials.clear()
-    self.started = false
-    self.cancelClosingHandlers()
+        discard await noCancel self.sendTeardownFrame(session, frame)
+
+      self.mix.unregisterRawSurbReplyHandler()
+      self.mix.unregisterMixDeliveryHandler(MixTransportCodec)
+      var shutdownTasks = newSeqOfCap[Future[void]](sessions.len)
+      for session in sessions:
+        shutdownTasks.add(
+          self.removeAndShutdownSession(
+            session, waitForHandlers = false, publishClosed = false
+          )
+        )
+      if shutdownTasks.len > 0:
+        checkFutures(await noCancel allFinished(shutdownTasks))
+      self.addressDestinations.clear()
+      self.sessionAttemptKeys.clear()
+      self.earlyResetSessions.clear()
+      self.replyCredentials.clear()
+      self.started = false
+      self.cancelClosingHandlers()
+    finally:
+      self.stopping = false
+      if self.stopTeardownFuture == stopTeardownDone:
+        self.stopTeardownFuture = nil
+      if self.stopFuture == stopDone:
+        self.stopFuture = nil
+      if not stopTeardownDone.finished:
+        stopTeardownDone.complete()
+
+    # Publish Closed session events after transport-owned teardown completes and
+    # both stop futures are cleared from self so Closed handlers can safely await
+    # stop() or start() without deadlocking, while the initiating stop() and any
+    # overlapping stop() callers that joined during teardown wait on stopDone
+    # until all Closed handlers finish.
+    if sessions.len > 0:
+      var closeEventTasks = newSeqOfCap[Future[void]](sessions.len)
+      for session in sessions:
+        closeEventTasks.add(self.publishSessionEvent(session, SessionEventKind.Closed))
+      checkFutures(await noCancel allFinished(closeEventTasks))
   finally:
-    self.stopping = false
-    if self.stopFuture == stopDone:
-      self.stopFuture = nil
     if not stopDone.finished:
       stopDone.complete()
-
-  # Publish Closed session events after transport-owned teardown completes and
-  # self.stopFuture is cleared so Closed handlers can safely await stop() or
-  # start() without deadlocking, while stop() still waits for those handlers.
-  if sessions.len > 0:
-    var closeEventTasks = newSeqOfCap[Future[void]](sessions.len)
-    for session in sessions:
-      closeEventTasks.add(self.publishSessionEvent(session, SessionEventKind.Closed))
-    checkFutures(await noCancel allFinished(closeEventTasks))
 
 proc stop*(self: MixTransport): Future[void] {.async: (raises: [CancelledError]).} =
   if not self.stopFuture.isNil:
@@ -1893,12 +1904,17 @@ proc stop*(self: MixTransport): Future[void] {.async: (raises: [CancelledError])
   if not self.started:
     return
 
-  let stopDone = Future[void].Raising([]).init(
-    "mix-transport.stop", {FutureFlag.OwnCancelSchedule}
-  )
+  let
+    stopTeardownDone = Future[void].Raising([]).init(
+      "mix-transport.stop-teardown", {FutureFlag.OwnCancelSchedule}
+    )
+    stopDone = Future[void].Raising([]).init(
+      "mix-transport.stop", {FutureFlag.OwnCancelSchedule}
+    )
   self.stopping = true
+  self.stopTeardownFuture = stopTeardownDone
   self.stopFuture = stopDone
-  let stopTask = self.runStop(stopDone)
+  let stopTask = self.runStop(stopTeardownDone, stopDone)
   await stopTask.join()
 
 {.pop.}
