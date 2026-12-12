@@ -1165,6 +1165,72 @@ suite "connect behavior under multiple callers":
 
     waitFor asyncTest()
 
+  test "retrying waiter does not start a fresh attempt after cancelAll returns":
+    proc asyncTest(): Future[void] {.async: (handleException: true).} =
+      let
+        transport = newSynchronizer()
+        cleanupGate = newAsyncEvent()
+        workerCancelled = newAsyncEvent()
+      var opCalls = 0
+
+      let op: ConnectOperation[(string, string), tuple[attempt, caller: int]] = proc(
+          key: (string, string)
+      ): Future[Result[tuple[attempt, caller: int], string]] {.
+          async: (raises: [CancelledError])
+      .} =
+        inc opCalls
+        if opCalls == 1:
+          try:
+            await newAsyncEvent().wait()
+            return ok((attempt: 1, caller: 1))
+          except CancelledError as exc:
+            workerCancelled.fire()
+            await noCancel cleanupGate.wait()
+            raise exc
+        return ok((attempt: 2, caller: 2))
+
+      let firstCall = transport.connectAttempts.connect(
+        ("destination1", "addr1"),
+        "destination1",
+        op,
+        transport.existingConnectionLookup(),
+      )
+      await sleepAsync(10.milliseconds)
+      check:
+        opCalls == 1
+        transport.connectAttempts.activeAttemptCount == 1
+
+      # Cancel the sole caller so the worker starts unwinding with
+      # retryAfterCancellation = true.
+      firstCall.cancelSoon()
+      require await workerCancelled.wait().withTimeout(1.seconds)
+
+      # A second same-key caller now waits on the cancelling worker's outcome.
+      let retryingCall = transport.connectAttempts.connect(
+        ("destination1", "addr1"),
+        "destination1",
+        op,
+        transport.existingConnectionLookup(),
+      )
+      await sleepAsync(10.milliseconds)
+      check not retryingCall.finished
+
+      # Release cleanup so finishAttempt removes the worker and completes its
+      # outcome; immediately invoke cancelAll before retryingCall resumes so
+      # cancelAll observes zero active attempts.
+      cleanupGate.fire()
+      await sleepAsync(0.milliseconds)
+      await transport.connectAttempts.cancelAll("transport stopped")
+
+      let retryResult = await retryingCall.wait(1.seconds)
+      check:
+        retryResult.isErr
+        retryResult.error == "transport stopped"
+        opCalls == 1
+        transport.connectAttempts.activeAttemptCount == 0
+
+    waitFor asyncTest()
+
   test "ResetSession closes every stream as a remote reset":
     let
       mix = createMixNodes(1)[0]
@@ -3154,5 +3220,250 @@ suite "MixTransport concurrent address connect":
         badSessionId.get() in resetSessionIds
         initiator.sessions.get(badSessionId.get()).isNone
         initiator.sessions.len == 1
+
+    waitFor run()
+
+  test "Closed handler awaiting stop does not deadlock direct or reset-triggered teardown":
+    proc run() {.async: (handleException: true).} =
+      let
+        nodes = createMixNodes(5)
+        initiatorMix = nodes[0]
+        recipientMix1 = nodes[3]
+        recipientMix2 = nodes[4]
+        initiator = newMixTransport(initiatorMix)
+        recipient1 = newMixTransport(recipientMix1)
+        recipient2 = newMixTransport(recipientMix2)
+      var
+        closedSessions: seq[PeerId]
+        reentrantStopsCompleted = 0
+
+      initiator.addSessionEventHandler(
+        proc(event: SessionEvent): Future[void] {.async: (raises: [CancelledError]).} =
+          if event.kind == SessionEventKind.Closed:
+            closedSessions.add(event.sessionId)
+            await initiator.stop()
+            inc reentrantStopsCompleted
+      )
+
+      for node in nodes:
+        await node.switch.start()
+        await node.start()
+      defer:
+        await initiator.stop()
+        await recipient1.stop()
+        await recipient2.stop()
+        for node in nodes:
+          await node.stop()
+          await node.switch.stop()
+
+      (await initiator.start()).expect("start initiator")
+      (await recipient1.start()).expect("start recipient1")
+      (await recipient2.start()).expect("start recipient2")
+
+      # Case 1: direct stop() with a live session whose Closed handler awaits stop().
+      let firstSession = (
+        await initiator.connect(recipientMix1.switch.peerInfo.peerId).wait(
+          TestOperationTimeout
+        )
+      ).expect("first connect")
+      require await initiator.stop().withTimeout(TestOperationTimeout)
+      check:
+        not initiator.started
+        firstSession.sessionId in closedSessions
+        reentrantStopsCompleted == 1
+
+      # Case 2: two live sessions; a remote ResetSession on session A runs the
+      # Closed handler which calls stop(), closing session B whose Closed handler
+      # also awaits stop().
+      closedSessions.setLen(0)
+      reentrantStopsCompleted = 0
+      (await initiator.start()).expect("restart initiator")
+      let
+        sessionA = (
+          await initiator.connect(recipientMix1.switch.peerInfo.peerId).wait(
+            TestOperationTimeout
+          )
+        ).expect("connect A")
+        sessionB = (
+          await initiator.connect(recipientMix2.switch.peerInfo.peerId).wait(
+            TestOperationTimeout
+          )
+        ).expect("connect B")
+
+      await initiator.handleTeardownFrame(
+        MixTransportFrame(
+          version: MixTransportVersion,
+          sessionId: sessionA.sessionId,
+          kind: FrameKind.ResetSession,
+        )
+      ).wait(TestOperationTimeout)
+
+      check:
+        not initiator.started
+        initiator.sessions.len == 0
+        sessionA.sessionId in closedSessions
+        sessionB.sessionId in closedSessions
+        reentrantStopsCompleted == 2
+
+    waitFor run()
+
+  test "Closed handler awaiting start restarts transport without deadlock":
+    proc run() {.async: (handleException: true).} =
+      let
+        nodes = createMixNodes(5)
+        initiatorMix = nodes[0]
+        recipientMix = nodes[^1]
+        initiator = newMixTransport(initiatorMix)
+        recipient = newMixTransport(recipientMix)
+      var
+        restartedFromClosed = false
+        restartOnce = true
+
+      initiator.addSessionEventHandler(
+        proc(event: SessionEvent): Future[void] {.async: (raises: [CancelledError]).} =
+          if event.kind == SessionEventKind.Closed and restartOnce:
+            restartOnce = false
+            (await initiator.start()).expect("restart inside Closed handler")
+            restartedFromClosed = true
+      )
+
+      for node in nodes:
+        await node.switch.start()
+        await node.start()
+      defer:
+        await initiator.stop()
+        await recipient.stop()
+        for node in nodes:
+          await node.stop()
+          await node.switch.stop()
+
+      (await initiator.start()).expect("start initiator")
+      (await recipient.start()).expect("start recipient")
+
+      let destination = recipientMix.switch.peerInfo.peerId
+      discard (await initiator.connect(destination).wait(TestOperationTimeout)).expect(
+        "initial connect"
+      )
+
+      require await initiator.stop().withTimeout(TestOperationTimeout)
+      check:
+        restartedFromClosed
+        initiator.started
+
+      let reopened = (
+        await initiator.connect(destination).wait(TestOperationTimeout)
+      ).expect("connect after Closed-handler restart")
+      check reopened.state == SessionState.Established
+
+    waitFor run()
+
+  test "recipient session acknowledged while stop waits before session snapshot still receives ResetSession":
+    proc run() {.async: (handleException: true).} =
+      let
+        nodes = createMixNodes(5)
+        initiatorMix = nodes[0]
+        recipientMix = nodes[^1]
+        initiator = newMixTransport(initiatorMix)
+        recipient = newMixTransport(recipientMix)
+        recipientEvents = newAsyncQueue[SessionEvent]()
+        secondAckEntered = newAsyncEvent()
+        releaseSecondAck = newAsyncEvent()
+        resetSent = newAsyncEvent()
+        pendingSendEntered = newAsyncEvent()
+        releasePendingCleanup = newAsyncEvent()
+        originalSurbSender = recipient.surbSender
+        originalDestSender = recipient.destinationSender
+      var
+        ackSendCount = 0
+        resetSessionIds: seq[PeerId]
+
+      recipient.addSessionEventHandler(
+        proc(event: SessionEvent): Future[void] {.async: (raises: [CancelledError]).} =
+          await recipientEvents.put(event)
+      )
+      recipient.surbSender = proc(
+          surb: sink SURB, payload: sink seq[byte]
+      ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
+        let frame = MixTransportFrame.decode(payload).expect("decode outbound surb frame")
+        if frame.kind == FrameKind.ConnectAck:
+          inc ackSendCount
+          if ackSendCount == 2:
+            secondAckEntered.fire()
+            await releaseSecondAck.wait()
+        elif frame.kind == FrameKind.ResetSession:
+          resetSessionIds.add(frame.sessionId)
+          resetSent.fire()
+        await originalSurbSender(move(surb), move(payload))
+
+      # Gate an outbound connect attempt on recipient so recipient.stop() suspends
+      # inside connectAttempts.cancelAll() BEFORE takeSessions().
+      recipient.destinationSender = proc(
+          destination: PeerId, info: Opt[MixPubInfo], payload: sink seq[byte]
+      ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
+        let frame = MixTransportFrame.decode(payload).expect("decode outbound frame")
+        if frame.kind == FrameKind.Connect:
+          pendingSendEntered.fire()
+          try:
+            await newAsyncEvent().wait()
+          except CancelledError as exc:
+            await noCancel releasePendingCleanup.wait()
+            raise exc
+        await originalDestSender(destination, info, move(payload))
+
+      for node in nodes:
+        await node.switch.start()
+        await node.start()
+      defer:
+        releaseSecondAck.fire()
+        releasePendingCleanup.fire()
+        await initiator.stop()
+        await recipient.stop()
+        for node in nodes:
+          await node.stop()
+          await node.switch.stop()
+
+      (await initiator.start()).expect("start initiator")
+      (await recipient.start()).expect("start recipient")
+
+      let
+        destination = recipientMix.switch.peerInfo.peerId
+        otherDest = initiatorMix.switch.peerInfo.peerId
+        sessionId = PeerId.random(initiatorMix.switch.rng).expect("session id")
+        pendingSession = initiator.sessions
+          .addInitiatorSession(destination, sessionId)
+          .expect("add pending session")
+        connectFrame =
+          initiator.createConnectFrame(destination, pendingSession).expect("connect frame")
+
+      let outboundConnect = recipient.connect(otherDest)
+      require await pendingSendEntered.wait().withTimeout(TestOperationTimeout)
+
+      let handleConnectTask = recipient.handleConnect(connectFrame)
+      require await secondAckEntered.wait().withTimeout(TestOperationTimeout)
+
+      # Start recipient.stop(); it now suspends inside connectAttempts.cancelAll(),
+      # BEFORE self.sessions.takeSessions().
+      let stopTask = recipient.stop()
+      await sleepAsync(20.milliseconds)
+      check not stopTask.finished
+
+      # Release the second ConnectAck while stop() is still ahead of takeSessions().
+      # handleConnect must suppress Established but leave sessionId registered so
+      # runStop transmits ResetSession for it.
+      releaseSecondAck.fire()
+      require await handleConnectTask.withTimeout(TestOperationTimeout)
+      check:
+        recipientEvents.len == 0
+        recipient.sessions.get(sessionId).isSome
+
+      releasePendingCleanup.fire()
+      require await stopTask.withTimeout(TestOperationTimeout)
+      let outboundRes = await outboundConnect.wait(TestOperationTimeout)
+      require await resetSent.wait().withTimeout(TestOperationTimeout)
+      check:
+        outboundRes.isErr
+        sessionId in resetSessionIds
+        recipientEvents.len == 0
+        recipient.sessions.len == 0
 
     waitFor run()
