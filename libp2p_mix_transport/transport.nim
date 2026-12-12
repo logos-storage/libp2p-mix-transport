@@ -434,20 +434,10 @@ proc destinationInfo(self: MixTransport, sessionId: PeerId): Opt[MixPubInfo] =
     return Opt.some(info[])
   Opt.none(MixPubInfo)
 
-proc sendPayloadToDestination(
-    self: MixTransport,
-    destination: PeerId,
-    info: Opt[MixPubInfo],
-    payload: sink seq[byte],
-): Future[Result[void, string]] {.async: (raw: true, raises: [CancelledError]).} =
-  self.destinationSender(destination, info, move(payload))
-
 proc sendToDestination(
     self: MixTransport, destination: PeerId, sessionId: PeerId, payload: sink seq[byte]
 ): Future[Result[void, string]] {.async: (raw: true, raises: [CancelledError]).} =
-  self.sendPayloadToDestination(
-    destination, self.destinationInfo(sessionId), move(payload)
-  )
+  self.destinationSender(destination, self.destinationInfo(sessionId), move(payload))
 
 proc sendBestEffortReset(
     self: MixTransport,
@@ -465,7 +455,7 @@ proc sendBestEffortReset(
   let payload = frame.encode().valueOr:
     return
   traceOutbound(frame)
-  discard await self.sendPayloadToDestination(destination, info, payload)
+  discard await self.destinationSender(destination, info, payload)
 
 proc runTrackedBestEffortReset(
     self: MixTransport,
@@ -925,16 +915,12 @@ proc handleConnect(
     error "error registering session", error = error
     return
 
-  var
-    keepSession = false
-    establishmentNotified = false
+  var keepSession = false
   defer:
     if not keepSession and self.sessions.get(frame.sessionId).get(nil) == session:
       let removed = self.sessions.remove(frame.sessionId)
       if removed.isSome and session.state != SessionState.Closed:
         await noCancel session.shutdown(waitForHandlers = false)
-    if not establishmentNotified:
-      session.notifyEstablished()
 
   session.initializeSurbSupply().isOkOr:
     return
@@ -964,7 +950,6 @@ proc handleConnect(
   if not self.isLiveEstablishedSession(session):
     return
   keepSession = true
-  establishmentNotified = true
   session.notifyEstablished()
   await self.publishSessionEvent(session, SessionEventKind.Established)
 
@@ -1468,6 +1453,16 @@ proc getExisting(
       return Opt.some(existing)
   return Opt.none(TransportSession)
 
+proc awaitExistingSession(
+    self: MixTransport, destination: PeerId
+): Future[Opt[TransportSession]] {.async: (raises: [CancelledError]).} =
+  let existing = self.getExisting(destination)
+  if existing.isSome:
+    await existing.get().waitUntilEstablished()
+    if self.isLiveEstablishedSession(existing.get()):
+      return Opt.some(existing.get())
+  Opt.none(TransportSession)
+
 proc connectInternal(
     self: MixTransport,
     destination: PeerId,
@@ -1479,27 +1474,22 @@ proc connectInternal(
   let sessionId = PeerId.random(self.mix.switch.rng).valueOr:
     return err("could not generate session identifier: " & $error)
   let session = self.sessions.addInitiatorSession(destination, sessionId).valueOr:
-    let existing = self.getExisting(destination)
+    let existing = await self.awaitExistingSession(destination)
     if existing.isSome:
-      await existing.get().waitUntilEstablished()
-      if self.isLiveEstablishedSession(existing.get()):
-        return ok(existing.get())
+      return ok(existing.get())
     return err(error)
 
   self.sessionAttemptKeys[sessionId] = attemptKey
   if info.isSome:
     self.addressDestinations[sessionId] = info.get()
 
-  var
-    keepSession = false
-    connectSendAttempted = false
+  var connectSendAttempted = false
   defer:
     self.sessionAttemptKeys.del(sessionId)
-    if not keepSession and
-        not (
-          session.state == SessionState.Established and
-          self.sessions.get(sessionId).get(nil) == session
-        ):
+    if not (
+      session.state == SessionState.Established and
+      self.sessions.get(sessionId).get(nil) == session
+    ):
       self.addressDestinations.del(sessionId)
       let removed = self.sessions.remove(sessionId)
       discard self.replyCredentials.removeSession(sessionId)
@@ -1519,13 +1509,9 @@ proc connectInternal(
   traceOutbound(frame)
   connectSendAttempted = true
   (await self.sendToDestination(destination, session.sessionId, payload)).isOkOr:
-    let existing = self.getExisting(destination)
+    let existing = await self.awaitExistingSession(destination)
     if existing.isSome:
-      if existing.get() == session:
-        keepSession = true
-      await existing.get().waitUntilEstablished()
-      if self.isLiveEstablishedSession(existing.get()):
-        return ok(existing.get())
+      return ok(existing.get())
     return err("could not send Connect frame: " & error)
 
   let suppliedCount = frame.surbs.len - DefaultReplySurbRedundancy
@@ -1536,31 +1522,21 @@ proc connectInternal(
 
   if not await session.waitUntilEstablished().withTimeout(self.connectTimeout):
     if self.isLiveEstablishedSession(session):
-      keepSession = true
       await session.waitUntilEstablished()
       if self.isLiveEstablishedSession(session):
         return ok(session)
       return err("MixTransport session closed while connecting")
-    let existing = self.getExisting(destination)
+    let existing = await self.awaitExistingSession(destination)
     if existing.isSome:
-      if existing.get() == session:
-        keepSession = true
-      await existing.get().waitUntilEstablished()
-      if self.isLiveEstablishedSession(existing.get()):
-        return ok(existing.get())
+      return ok(existing.get())
     return err("MixTransport connect timed out")
 
   if self.isLiveEstablishedSession(session):
-    keepSession = true
     return ok(session)
 
-  let existing = self.getExisting(destination)
+  let existing = await self.awaitExistingSession(destination)
   if existing.isSome:
-    if existing.get() == session:
-      keepSession = true
-    await existing.get().waitUntilEstablished()
-    if self.isLiveEstablishedSession(existing.get()):
-      return ok(existing.get())
+    return ok(existing.get())
   err("MixTransport session closed while connecting")
 
 proc connect*(
@@ -1593,7 +1569,6 @@ proc connect*(
   if candidates.len == 0 and not self.mix.nodePool.isNil:
     let poolInfo = self.mix.nodePool.get(destination)
     if poolInfo.isSome:
-      candidates.add(poolInfo.get())
       candidateKeys.add(mixCandidateKey(poolInfo.get()))
 
   let attemptKey = ConnectAttemptKey(
@@ -1603,19 +1578,13 @@ proc connect*(
   let withMixInfo: ConnectOperation[ConnectAttemptKey, TransportSession] = proc(
       key: ConnectAttemptKey
   ): Future[Result[TransportSession, string]] {.async: (raises: [CancelledError]).} =
-    if not self.started:
-      return err("MixTransport is not started")
     if candidates.len == 0:
       return await self.connectInternal(destination, key)
     var failure: string
     for candidate in candidates:
-      if not self.started:
-        return err("MixTransport is not started")
-      let existing = self.getExisting(destination)
+      let existing = await self.awaitExistingSession(destination)
       if existing.isSome:
-        await existing.get().waitUntilEstablished()
-        if self.isLiveEstablishedSession(existing.get()):
-          return ok(existing.get())
+        return ok(existing.get())
       let attempt = await self.connectInternal(destination, key, Opt.some(candidate))
       if attempt.isOk:
         return attempt

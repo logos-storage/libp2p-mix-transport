@@ -1598,7 +1598,7 @@ suite "MixTransport concurrent address connect":
         await f.stop()
 
       let
-        goodAddr = f.recipientMix.mixNodeInfo.toMixPubInfo().toMixAddress().expect("good addr")
+        goodAddr = goodMixAddress(f.recipientMix)
         badAddr = makeBadMixAddress(f.recipientMix)
         badCall = f.initiator.connect(f.destination, @[badAddr])
 
@@ -1800,7 +1800,7 @@ suite "MixTransport concurrent address connect":
         await originalDeliveryHandler(delivery)
 
       # Case 1: connect(P) coalesces with connect(P, @[poolAddr]) and suffixed/duplicate forms,
-      # and retains the resolved route after nodePool removal.
+      # while keeping dynamic MixDestination.exitNode(P) routing instead of pinning the route.
       let
         poolCall = f.initiator.connect(f.destination)
         addrCall = f.initiator.connect(f.destination, @[poolAddr])
@@ -1815,12 +1815,9 @@ suite "MixTransport concurrent address connect":
       check:
         s1 == s2
         s2 == s3
-        s1.sessionId in f.initiator.addressDestinations
+        s1.sessionId notin f.initiator.addressDestinations
         connectFramesReceived == 1
         f.initiator.connectAttempts.activeAttemptCount == 0
-
-      discard f.initiatorMix.nodePool.remove(f.destination)
-      await f.verifyRoundTrip("dial after nodePool removal")
 
       (await f.initiator.disconnect(s1)).expect("disconnect first session")
       let recipientSession = f.recipient.sessions.get(s1.sessionId)
@@ -1829,7 +1826,9 @@ suite "MixTransport concurrent address connect":
           TestOperationTimeout
         )
 
-      # Case 2: identical explicit address calls coalesce when destination is absent from pool.
+      # Case 2: identical explicit address calls coalesce when destination is absent from pool,
+      # pin the explicit address destination, and support normal stream traffic.
+      discard f.initiatorMix.nodePool.remove(f.destination)
       connectFramesReceived = 0
       let
         explicit1 = f.initiator.connect(f.destination, @[poolAddr])
@@ -1841,8 +1840,10 @@ suite "MixTransport concurrent address connect":
         e2 = (await explicit2.wait(TestOperationTimeout)).expect("explicit connect 2")
       check:
         e1 == e2
+        e1.sessionId in f.initiator.addressDestinations
         connectFramesReceived == 1
         f.initiator.connectAttempts.activeAttemptCount == 0
+      await f.verifyRoundTrip("dial on explicit-address session")
 
     waitFor run()
 
@@ -1967,7 +1968,7 @@ suite "MixTransport concurrent address connect":
         await originalDestSender(destination, info, move(payload))
 
       let
-        goodAddr = f.recipientMix.mixNodeInfo.toMixPubInfo().toMixAddress().expect("good addr")
+        goodAddr = goodMixAddress(f.recipientMix)
         badCall = f.initiator.connect(f.destination, @[makeBadMixAddress(f.recipientMix)])
       require await waitUntil(
         proc(): bool =
@@ -2087,7 +2088,7 @@ suite "MixTransport concurrent address connect":
 
       let
         goodInfo = f.recipientMix.mixNodeInfo.toMixPubInfo()
-        goodAddr = goodInfo.toMixAddress().expect("good addr")
+        goodAddr = goodMixAddress(f.recipientMix)
         badAddr = makeBadMixAddress(f.recipientMix)
         originalDestSender = f.initiator.destinationSender
 
