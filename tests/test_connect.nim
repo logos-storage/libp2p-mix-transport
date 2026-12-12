@@ -2169,21 +2169,20 @@ suite "MixTransport concurrent address connect":
       let connectFut = initiator.connect(destination, @[destAddr])
       require await handlerEntered.wait().withTimeout(TestOperationTimeout)
 
-      # Also verify getExisting fast path waits for the suspending Established handler.
+      # Verify getExisting fast path returns immediately (matching base so
+      # re-entrant Established handlers do not deadlock), while the originating
+      # connect still waits for the suspending Established handler across timeout.
       let fastPathFut = initiator.connect(destination, @[destAddr])
+      let fastSession = (await fastPathFut.wait(TestOperationTimeout)).expect(
+          "fast path connect should return established winner immediately"
+        )
       await sleepAsync(2200.milliseconds)
-      check:
-        not connectFut.finished
-        not fastPathFut.finished
+      check not connectFut.finished
 
       releaseHandler.fire()
-      let
-        session = (await connectFut.wait(TestOperationTimeout)).expect(
-            "connect should return established winner after handler finishes"
-          )
-        fastSession = (await fastPathFut.wait(TestOperationTimeout)).expect(
-            "fast path connect should return same established winner"
-          )
+      let session = (await connectFut.wait(TestOperationTimeout)).expect(
+          "connect should return established winner after handler finishes"
+        )
 
       check:
         session == fastSession
@@ -2620,5 +2619,540 @@ suite "MixTransport concurrent address connect":
       check (await stream.readLp(1024).wait(TestOperationTimeout)) ==
         TestResponse.toBytes()
       await stream.close()
+
+    waitFor run()
+
+  test "Established handlers can await same-peer connect and dial on initiator and recipient":
+    proc run() {.async: (handleException: true).} =
+      let
+        nodes = createMixNodes(5)
+        initiatorMix = nodes[0]
+        recipientMix = nodes[^1]
+        initiator = newMixTransport(
+          initiatorMix,
+          connectTimeout = 3.seconds,
+          streamOpenTimeout = TestOperationTimeout,
+        )
+        recipient = newMixTransport(
+          recipientMix,
+          connectTimeout = 3.seconds,
+          streamOpenTimeout = TestOperationTimeout,
+        )
+        initiatorInvocations = newAsyncQueue[ProtocolInvocation]()
+        initiatorRequests = newAsyncQueue[seq[byte]]()
+        recipientInvocations = newAsyncQueue[ProtocolInvocation]()
+        recipientRequests = newAsyncQueue[seq[byte]]()
+        keepRunning = newAsyncEvent()
+        recipientHandlerDone = newAsyncEvent()
+      var
+        initiatorEstablishedCount = 0
+        recipientEstablishedCount = 0
+        initiatorReentrantOk = false
+        recipientReentrantOk = false
+        initiatorHandlerError = ""
+        recipientHandlerError = ""
+
+      initiatorMix.switch.mount(
+        newTestProtocol(TestCodec, initiatorInvocations, initiatorRequests, keepRunning)
+      )
+      recipientMix.switch.mount(
+        newTestProtocol(TestCodec, recipientInvocations, recipientRequests, keepRunning)
+      )
+
+      initiator.addSessionEventHandler(
+        proc(event: SessionEvent): Future[void] {.async: (raises: [CancelledError]).} =
+          if event.kind == SessionEventKind.Established:
+            inc initiatorEstablishedCount
+            let reused = (await initiator.connect(event.peerId)).expect(
+                "re-entrant initiator connect inside Established handler"
+              )
+            doAssert reused.sessionId == event.sessionId
+            let stream = (await initiator.dial(event.peerId, TestCodec)).expect(
+                "re-entrant initiator dial inside Established handler"
+              )
+            try:
+              await stream.writeLp(TestRequest)
+              let reply = await stream.readLp(1024).wait(TestOperationTimeout)
+              doAssert reply == TestResponse.toBytes()
+              await stream.close()
+              initiatorReentrantOk = true
+            except CancelledError as exc:
+              raise exc
+            except CatchableError as exc:
+              initiatorHandlerError = exc.msg
+      )
+
+      recipient.addSessionEventHandler(
+        proc(event: SessionEvent): Future[void] {.async: (raises: [CancelledError]).} =
+          if event.kind == SessionEventKind.Established:
+            inc recipientEstablishedCount
+            let reused = (await recipient.connect(event.peerId)).expect(
+                "re-entrant recipient connect inside Established handler"
+              )
+            doAssert reused.sessionId == event.sessionId
+            let stream = (await recipient.dial(event.peerId, TestCodec)).expect(
+                "re-entrant recipient dial inside Established handler"
+              )
+            try:
+              await stream.writeLp(TestRequest)
+              let reply = await stream.readLp(1024).wait(TestOperationTimeout)
+              doAssert reply == TestResponse.toBytes()
+              await stream.close()
+              recipientReentrantOk = true
+            except CancelledError as exc:
+              raise exc
+            except CatchableError as exc:
+              recipientHandlerError = exc.msg
+            recipientHandlerDone.fire()
+      )
+
+      for node in nodes:
+        await node.switch.start()
+        await node.start()
+      defer:
+        await initiator.stop()
+        await recipient.stop()
+        for node in nodes:
+          await node.stop()
+          await node.switch.stop()
+
+      (await initiator.start()).expect("start initiator")
+      (await recipient.start()).expect("start recipient")
+
+      let
+        destination = recipientMix.switch.peerInfo.peerId
+        destAddr = recipientMix.mixNodeInfo.toMixPubInfo().toMixAddress().expect("dest addr")
+      discard initiatorMix.nodePool.remove(destination)
+
+      let session = (
+        await initiator.connect(destination, @[destAddr]).wait(TestOperationTimeout)
+      ).expect("outer initiator connect should complete without deadlock")
+      require await recipientHandlerDone.wait().withTimeout(TestOperationTimeout)
+
+      check:
+        session.state == SessionState.Established
+        initiatorEstablishedCount == 1
+        recipientEstablishedCount == 1
+        initiatorHandlerError == ""
+        recipientHandlerError == ""
+        initiatorReentrantOk
+        recipientReentrantOk
+      check (await recipientRequests.get().wait(TestOperationTimeout)) ==
+        TestRequest.toBytes()
+      check (await initiatorRequests.get().wait(TestOperationTimeout)) ==
+        TestRequest.toBytes()
+
+    waitFor run()
+
+  test "waiting recipient connect does not publish or return session removed by stop":
+    proc run() {.async: (handleException: true).} =
+      let
+        nodes = createMixNodes(5)
+        initiatorMix = nodes[0]
+        recipientMix = nodes[^1]
+        initiator = newMixTransport(initiatorMix)
+        recipient = newMixTransport(recipientMix)
+        recipientEvents = newAsyncQueue[SessionEvent]()
+        secondAckEntered = newAsyncEvent()
+        releaseSecondAck = newAsyncEvent()
+        stopResetEntered = newAsyncEvent()
+        releaseStopReset = newAsyncEvent()
+        originalSurbSender = recipient.surbSender
+      var ackSendCount = 0
+
+      recipient.addSessionEventHandler(
+        proc(event: SessionEvent): Future[void] {.async: (raises: [CancelledError]).} =
+          await recipientEvents.put(event)
+      )
+      recipient.surbSender = proc(
+          surb: sink SURB, payload: sink seq[byte]
+      ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
+        let frame = MixTransportFrame.decode(payload).expect("decode outbound surb frame")
+        if frame.kind == FrameKind.ConnectAck:
+          inc ackSendCount
+          if ackSendCount == 2:
+            secondAckEntered.fire()
+            await releaseSecondAck.wait()
+        elif frame.kind == FrameKind.ResetSession:
+          stopResetEntered.fire()
+          await releaseStopReset.wait()
+        await originalSurbSender(move(surb), move(payload))
+
+      for node in nodes:
+        await node.switch.start()
+        await node.start()
+      defer:
+        releaseSecondAck.fire()
+        releaseStopReset.fire()
+        await initiator.stop()
+        await recipient.stop()
+        for node in nodes:
+          await node.stop()
+          await node.switch.stop()
+
+      (await initiator.start()).expect("start initiator")
+      (await recipient.start()).expect("start recipient")
+
+      let
+        destination = recipientMix.switch.peerInfo.peerId
+        sessionId = PeerId.random(initiatorMix.switch.rng).expect("session id")
+        pendingSession = initiator.sessions
+          .addInitiatorSession(destination, sessionId)
+          .expect("add pending session")
+        connectFrame =
+          initiator.createConnectFrame(destination, pendingSession).expect("connect frame")
+
+      let handleConnectTask = recipient.handleConnect(connectFrame)
+      require await secondAckEntered.wait().withTimeout(TestOperationTimeout)
+
+      let waitingConnect = recipient.connect(sessionId)
+      await sleepAsync(20.milliseconds)
+      check not waitingConnect.finished
+
+      # stop() takes the session store and suspends while sending teardown before
+      # session.shutdown() marks the session closed.
+      let stopTask = recipient.stop()
+      require await stopResetEntered.wait().withTimeout(TestOperationTimeout)
+
+      # Completing the ACK batch now wakes waitingConnect while stop() is still
+      # in teardown; waitingConnect must fail without publishing Established.
+      releaseSecondAck.fire()
+      require await handleConnectTask.withTimeout(TestOperationTimeout)
+      let connectRes = await waitingConnect.wait(TestOperationTimeout)
+      check:
+        connectRes.isErr
+        recipientEvents.len == 0
+        recipient.sessions.len == 0
+
+      releaseStopReset.fire()
+      require await stopTask.withTimeout(TestOperationTimeout)
+
+    waitFor run()
+
+  test "incoming Connect during stop cannot survive restart and publish in new run":
+    proc run() {.async: (handleException: true).} =
+      let
+        nodes = createMixNodes(5)
+        initiatorMix = nodes[0]
+        recipientMix = nodes[^1]
+        initiator = newMixTransport(initiatorMix)
+        recipient = newMixTransport(recipientMix)
+        recipientEvents = newAsyncQueue[SessionEvent]()
+        stopResetEntered = newAsyncEvent()
+        releaseStopReset = newAsyncEvent()
+        originalSurbSender = recipient.surbSender
+      var lateAckCount = 0
+
+      recipient.addSessionEventHandler(
+        proc(event: SessionEvent): Future[void] {.async: (raises: [CancelledError]).} =
+          await recipientEvents.put(event)
+      )
+
+      for node in nodes:
+        await node.switch.start()
+        await node.start()
+      defer:
+        releaseStopReset.fire()
+        await initiator.stop()
+        await recipient.stop()
+        for node in nodes:
+          await node.stop()
+          await node.switch.stop()
+
+      (await initiator.start()).expect("start initiator")
+      (await recipient.start()).expect("start recipient")
+
+      let destination = recipientMix.switch.peerInfo.peerId
+      # Establish an initial session so recipient.stop() has a teardown frame to gate on.
+      let initialSession = (await initiator.connect(destination)).expect("initial connect")
+      let initialEvent = await recipientEvents.get().wait(TestOperationTimeout)
+      check:
+        initialEvent.kind == SessionEventKind.Established
+        initialEvent.sessionId == initialSession.sessionId
+
+      let
+        lateSessionId = PeerId.random(initiatorMix.switch.rng).expect("late session id")
+        # Create a second initiator transport to build a valid Connect frame for lateSessionId.
+        secondInitiator = newMixTransport(initiatorMix)
+        pendingLate = secondInitiator.sessions
+          .addInitiatorSession(destination, lateSessionId)
+          .expect("pending late session")
+        lateConnectFrame = secondInitiator
+          .createConnectFrame(destination, pendingLate)
+          .expect("late connect frame")
+
+      recipient.surbSender = proc(
+          surb: sink SURB, payload: sink seq[byte]
+      ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
+        let frame = MixTransportFrame.decode(payload).expect("decode outbound surb frame")
+        if frame.kind == FrameKind.ResetSession:
+          stopResetEntered.fire()
+          await releaseStopReset.wait()
+        elif frame.kind == FrameKind.ConnectAck and frame.sessionId == lateSessionId:
+          inc lateAckCount
+        await originalSurbSender(move(surb), move(payload))
+
+      let stopTask = recipient.stop()
+      require await stopResetEntered.wait().withTimeout(TestOperationTimeout)
+
+      # Deliver an incoming Connect while stop() has already taken sessions and is
+      # suspended in teardown; it must be rejected before registration.
+      await recipient.handleConnect(lateConnectFrame)
+      check:
+        recipient.sessions.get(lateSessionId).isNone
+        lateAckCount == 0
+
+      releaseStopReset.fire()
+      require await stopTask.withTimeout(TestOperationTimeout)
+      (await recipient.start()).expect("restart recipient")
+
+      check:
+        recipient.sessions.len == 0
+        lateAckCount == 0
+      while recipientEvents.len > 0:
+        let ev = await recipientEvents.get().wait(TestOperationTimeout)
+        check ev.sessionId != lateSessionId
+
+    waitFor run()
+
+  test "overlapping stop calls share teardown and block restart until completion":
+    proc run() {.async: (handleException: true).} =
+      let
+        nodes = createMixNodes(5)
+        initiatorMix = nodes[0]
+        recipientMix = nodes[^1]
+        initiator = newMixTransport(
+          initiatorMix,
+          connectTimeout = 15.seconds,
+          streamOpenTimeout = TestOperationTimeout,
+        )
+        recipient = newMixTransport(
+          recipientMix,
+          connectTimeout = TestOperationTimeout,
+          streamOpenTimeout = TestOperationTimeout,
+        )
+        resetStarted = newAsyncEvent()
+        releaseReset = newAsyncEvent()
+        originalDestSender = initiator.destinationSender
+      var gateFirstReset = true
+
+      initiator.destinationSender = proc(
+          destination: PeerId, info: Opt[MixPubInfo], payload: sink seq[byte]
+      ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
+        let frame = MixTransportFrame.decode(payload).expect("decode outbound frame")
+        if frame.kind == FrameKind.ResetSession and gateFirstReset:
+          gateFirstReset = false
+          resetStarted.fire()
+          # Swallow cancellation once? No — stay parked in noCancel until released so
+          # stop()'s reset-task join suspends cleanly until the test releases it.
+          await noCancel releaseReset.wait()
+          return ok()
+        await originalDestSender(destination, info, move(payload))
+
+      for node in nodes:
+        await node.switch.start()
+        await node.start()
+      defer:
+        releaseReset.fire()
+        await initiator.stop()
+        await recipient.stop()
+        for node in nodes:
+          await node.stop()
+          await node.switch.stop()
+
+      (await initiator.start()).expect("start initiator")
+      (await recipient.start()).expect("start recipient")
+
+      let destination = recipientMix.switch.peerInfo.peerId
+      discard initiatorMix.nodePool.remove(destination)
+
+      let
+        goodInfo = recipientMix.mixNodeInfo.toMixPubInfo()
+        goodAddr = goodInfo.toMixAddress().expect("good addr")
+      var badInfo = goodInfo
+      badInfo.mixPubKey = MixNodeInfo.generateRandom(4295, newRng()).mixPubKey
+      let badAddr = badInfo.toMixAddress().expect("bad addr")
+
+      let badCall = initiator.connect(destination, @[badAddr])
+      let badDeadline = Moment.now() + 2.seconds
+      while initiator.connectAttempts.activeAttemptCount(destination) == 0 and
+          Moment.now() < badDeadline:
+        await sleepAsync(5.milliseconds)
+      require initiator.connectAttempts.activeAttemptCount(destination) == 1
+
+      let goodCall = initiator.connect(destination, @[goodAddr])
+      discard (await goodCall.wait(5.seconds)).expect("good connect")
+      discard (await badCall.wait(5.seconds)).expect("bad connect superseded")
+      require await resetStarted.wait().withTimeout(2.seconds)
+
+      # First stop() suspends joining the pending reset task.
+      let
+        stop1 = initiator.stop()
+        stop2 = initiator.stop()
+        restartFut = initiator.start()
+      await sleepAsync(30.milliseconds)
+      check:
+        not stop1.finished
+        not stop2.finished
+        not restartFut.finished
+
+      releaseReset.fire()
+      require await stop1.withTimeout(TestOperationTimeout)
+      require await stop2.withTimeout(TestOperationTimeout)
+      (await restartFut.wait(TestOperationTimeout)).expect("restart after shared stop")
+      check initiator.started
+
+      # Verify restarted transport handlers are intact and a new session works.
+      let restartedSession = (
+        await initiator.connect(destination, @[goodAddr]).wait(TestOperationTimeout)
+      ).expect("connect after restart")
+      check restartedSession.state == SessionState.Established
+
+    waitFor run()
+
+  test "earlyResetSessions entry expires after TTL and allows subsequent Connect":
+    proc run() {.async: (handleException: true).} =
+      let
+        nodes = createMixNodes(5)
+        initiatorMix = nodes[0]
+        recipientMix = nodes[^1]
+        initiator = newMixTransport(initiatorMix)
+        recipient = newMixTransport(recipientMix)
+        recipientEvents = newAsyncQueue[SessionEvent]()
+
+      recipient.earlyResetSessionTtl = 40.milliseconds
+      recipient.addSessionEventHandler(
+        proc(event: SessionEvent): Future[void] {.async: (raises: [CancelledError]).} =
+          await recipientEvents.put(event)
+      )
+
+      for node in nodes:
+        await node.switch.start()
+        await node.start()
+      defer:
+        await initiator.stop()
+        await recipient.stop()
+        for node in nodes:
+          await node.stop()
+          await node.switch.stop()
+
+      (await initiator.start()).expect("start initiator")
+      (await recipient.start()).expect("start recipient")
+
+      let
+        destination = recipientMix.switch.peerInfo.peerId
+        sessionId = PeerId.random(initiatorMix.switch.rng).expect("session id")
+        pending = initiator.sessions
+          .addInitiatorSession(destination, sessionId)
+          .expect("pending session")
+        connectFrame =
+          initiator.createConnectFrame(destination, pending).expect("connect frame")
+        earlyReset = MixTransportFrame(
+          version: MixTransportVersion,
+          sessionId: sessionId,
+          kind: FrameKind.ResetSession,
+        )
+
+      await recipient.handleTeardownFrame(earlyReset)
+      check recipient.earlyResetSessions.len == 1
+
+      await sleepAsync(80.milliseconds)
+      await recipient.handleConnect(connectFrame)
+
+      check:
+        recipient.earlyResetSessions.len == 0
+        recipient.sessions.get(sessionId).isSome
+      let ev = await recipientEvents.get().wait(TestOperationTimeout)
+      check:
+        ev.kind == SessionEventKind.Established
+        ev.sessionId == sessionId
+
+    waitFor run()
+
+  test "superseded cancellation during Connect send cleans up and schedules ResetSession":
+    proc run() {.async: (handleException: true).} =
+      let
+        nodes = createMixNodes(5)
+        initiatorMix = nodes[0]
+        recipientMix = nodes[^1]
+        initiator = newMixTransport(
+          initiatorMix,
+          connectTimeout = 15.seconds,
+          streamOpenTimeout = TestOperationTimeout,
+        )
+        recipient = newMixTransport(
+          recipientMix,
+          connectTimeout = TestOperationTimeout,
+          streamOpenTimeout = TestOperationTimeout,
+        )
+        badSendEntered = newAsyncEvent()
+        releaseBadSend = newAsyncEvent()
+        resetScheduled = newAsyncEvent()
+        originalDestSender = initiator.destinationSender
+      var
+        badSessionId = Opt.none(PeerId)
+        badSendCancelled = false
+        resetSessionIds: seq[PeerId]
+
+      initiator.destinationSender = proc(
+          destination: PeerId, info: Opt[MixPubInfo], payload: sink seq[byte]
+      ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
+        let frame = MixTransportFrame.decode(payload).expect("decode outbound frame")
+        if frame.kind == FrameKind.Connect and badSessionId.isNone:
+          badSessionId = Opt.some(frame.sessionId)
+          badSendEntered.fire()
+          try:
+            await releaseBadSend.wait()
+          except CancelledError as exc:
+            badSendCancelled = true
+            raise exc
+        elif frame.kind == FrameKind.ResetSession:
+          resetSessionIds.add(frame.sessionId)
+          resetScheduled.fire()
+        await originalDestSender(destination, info, move(payload))
+
+      for node in nodes:
+        await node.switch.start()
+        await node.start()
+      defer:
+        releaseBadSend.fire()
+        await initiator.stop()
+        await recipient.stop()
+        for node in nodes:
+          await node.stop()
+          await node.switch.stop()
+
+      (await initiator.start()).expect("start initiator")
+      (await recipient.start()).expect("start recipient")
+
+      let destination = recipientMix.switch.peerInfo.peerId
+      discard initiatorMix.nodePool.remove(destination)
+
+      let
+        goodInfo = recipientMix.mixNodeInfo.toMixPubInfo()
+        goodAddr = goodInfo.toMixAddress().expect("good addr")
+      var badInfo = goodInfo
+      badInfo.mixPubKey = MixNodeInfo.generateRandom(4294, newRng()).mixPubKey
+      let badAddr = badInfo.toMixAddress().expect("bad addr")
+
+      let badCall = initiator.connect(destination, @[badAddr])
+      require await badSendEntered.wait().withTimeout(TestOperationTimeout)
+
+      let goodCall = initiator.connect(destination, @[goodAddr])
+      let
+        goodSession = (await goodCall.wait(5.seconds)).expect("good connect")
+        badSession = (await badCall.wait(5.seconds)).expect(
+            "bad connect cancelled mid-send should receive winning session"
+          )
+
+      require await resetScheduled.wait().withTimeout(TestOperationTimeout)
+      check:
+        badSendCancelled
+        badSession == goodSession
+        badSessionId.isSome
+        badSessionId.get() != goodSession.sessionId
+        badSessionId.get() in resetSessionIds
+        initiator.sessions.get(badSessionId.get()).isNone
+        initiator.sessions.len == 1
 
     waitFor run()

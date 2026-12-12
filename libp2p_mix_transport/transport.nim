@@ -99,6 +99,7 @@ type
     dataRetransmissionsEnabled: bool
     started: bool
     stopping: bool
+    stopFuture: Future[void].Raising([])
 
 func hash(candidate: CanonicalMixCandidate): Hash =
   var h: Hash = 0
@@ -147,6 +148,13 @@ proc scheduleBestEffortReset(
 proc discardDuplicateInitiatorSession(
   self: MixTransport, session: TransportSession
 ): Future[void] {.async: (raises: [CancelledError]).}
+
+proc isLiveEstablishedSession(
+    self: MixTransport, session: TransportSession
+): bool =
+  self.started and not self.stopping and
+    session.state == SessionState.Established and
+    self.sessions.get(session.sessionId).get(nil) == session
 
 proc addSessionEventHandler*(
     self: MixTransport, handler: SessionEventHandler
@@ -325,6 +333,9 @@ proc handleReplyFrame(
 
   case frame.kind
   of FrameKind.ConnectAck:
+    if not self.started or self.stopping:
+      trace "discard reply frame - transport is not running"
+      return
     if session.role != SessionRole.Initiator:
       trace "discard reply frame - we are not the initiator"
       return
@@ -339,10 +350,7 @@ proc handleReplyFrame(
       session.notifyEstablished()
     self.startSurbSupplier(session)
     await self.publishSessionEvent(session, SessionEventKind.Established)
-    session.notifyEstablished()
-    if session.destination.isSome and session.state == SessionState.Established and
-        self.sessions.get(session.sessionId).get(nil) == session and self.started and
-        not self.stopping:
+    if session.destination.isSome and self.isLiveEstablishedSession(session):
       await noCancel self.connectAttempts.supersedeGroup(
         session.destination.get(), Result[TransportSession, string].ok(session), excludeKey
       )
@@ -434,11 +442,7 @@ proc sendPayloadToDestination(
     info: Opt[MixPubInfo],
     payload: sink seq[byte],
 ): Future[Result[void, string]] {.async: (raw: true, raises: [CancelledError]).} =
-  if not self.destinationSender.isNil:
-    return self.destinationSender(destination, info, move(payload))
-  if info.isSome:
-    return self.mix.send(info.get(), MixTransportCodec, move(payload))
-  self.mix.send(MixDestination.exitNode(destination), MixTransportCodec, move(payload))
+  self.destinationSender(destination, info, move(payload))
 
 proc sendToDestination(
     self: MixTransport, destination: PeerId, sessionId: PeerId, payload: sink seq[byte]
@@ -796,7 +800,7 @@ proc handleTeardownFrame(
     self: MixTransport, frame: MixTransportFrame
 ): Future[void] {.async: (raises: [CancelledError]).} =
   let session = self.sessions.get(frame.sessionId).valueOr:
-    if frame.kind == FrameKind.ResetSession:
+    if frame.kind == FrameKind.ResetSession and self.started and not self.stopping:
       self.recordEarlyResetSession(frame.sessionId)
       trace "Recorded early ResetSession for unknown session",
         sessionId = frame.sessionId
@@ -904,6 +908,9 @@ proc handleConnect(
   logScope:
     sessionId = frame.sessionId
 
+  if not self.started or self.stopping:
+    trace "ignoring Connect because transport is not running"
+    return
   if self.sessions.get(frame.sessionId).isSome:
     trace "session already exists, ignoring connect"
     return
@@ -920,12 +927,16 @@ proc handleConnect(
     error "error registering session", error = error
     return
 
-  var keepSession = false
+  var
+    keepSession = false
+    establishmentNotified = false
   defer:
     if not keepSession:
       let removed = self.sessions.remove(frame.sessionId)
       if removed.isSome and session.state != SessionState.Closed:
         await noCancel session.shutdown(waitForHandlers = false)
+    if not establishmentNotified:
+      session.notifyEstablished()
 
   session.initializeSurbSupply().isOkOr:
     return
@@ -949,16 +960,14 @@ proc handleConnect(
   # and have its frames dropped.
   self.sessions.establish(session, notify = false).isOkOr:
     return
-  defer:
-    session.notifyEstablished()
   (await self.sendWithSurbRedundancyBatch(replyBatch, payload)).isOkOr:
     return
 
-  if not self.started or self.stopping or
-      session.state != SessionState.Established or
-      self.sessions.get(frame.sessionId).get(nil) != session:
+  if not self.isLiveEstablishedSession(session):
     return
   keepSession = true
+  establishmentNotified = true
+  session.notifyEstablished()
   await self.publishSessionEvent(session, SessionEventKind.Established)
 
 proc handleOpenStream(
@@ -1446,6 +1455,8 @@ proc createConnectFrame(
 proc getExisting(
     self: MixTransport, destination: PeerId
 ): Opt[TransportSession] {.nimcall, gcsafe.} =
+  if not self.started or self.stopping:
+    return Opt.none(TransportSession)
   let bySessionId = self.sessions.get(destination)
   if bySessionId.isSome:
     let existing = bySessionId.get()
@@ -1471,7 +1482,7 @@ proc connectInternal(
     let existing = self.getExisting(destination)
     if existing.isSome:
       await existing.get().waitUntilEstablished()
-      if existing.get().state == SessionState.Established:
+      if self.isLiveEstablishedSession(existing.get()):
         return ok(existing.get())
     return err(error)
 
@@ -1518,11 +1529,10 @@ proc connectInternal(
     )
 
   if not await session.waitUntilEstablished().withTimeout(self.connectTimeout):
-    if session.state == SessionState.Established and
-        self.sessions.get(sessionId).get(nil) == session:
+    if self.isLiveEstablishedSession(session):
       keepSession = true
       await session.waitUntilEstablished()
-      if session.state == SessionState.Established:
+      if self.isLiveEstablishedSession(session):
         return ok(session)
       return err("MixTransport session closed while connecting")
     let existing = self.getExisting(destination)
@@ -1530,11 +1540,11 @@ proc connectInternal(
       if existing.get() == session:
         keepSession = true
       await existing.get().waitUntilEstablished()
-      if existing.get().state == SessionState.Established:
+      if self.isLiveEstablishedSession(existing.get()):
         return ok(existing.get())
     return err("MixTransport connect timed out")
 
-  if session.state == SessionState.Established:
+  if self.isLiveEstablishedSession(session):
     keepSession = true
     return ok(session)
 
@@ -1543,7 +1553,7 @@ proc connectInternal(
     if existing.get() == session:
       keepSession = true
     await existing.get().waitUntilEstablished()
-    if existing.get().state == SessionState.Established:
+    if self.isLiveEstablishedSession(existing.get()):
       return ok(existing.get())
   err("MixTransport session closed while connecting")
 
@@ -1594,7 +1604,7 @@ proc connect*(
       let existing = self.getExisting(destination)
       if existing.isSome:
         await existing.get().waitUntilEstablished()
-        if existing.get().state == SessionState.Established:
+        if self.isLiveEstablishedSession(existing.get()):
           return ok(existing.get())
       let attempt = await self.connectInternal(destination, key, Opt.some(candidate))
       if attempt.isOk:
@@ -1616,10 +1626,25 @@ proc connect*(
     return err(error)
 
   if existing:
-    await session.waitUntilEstablished()
-    if session.state != SessionState.Established:
+    if session.role == SessionRole.Recipient:
+      # Recipient marks a session Established before sending ConnectAck so
+      # early inbound frames are accepted, and signals established once the
+      # ACK batch succeeds (before publishing Established). Waiting here
+      # prevents returning or publishing a session whose ACK failed or was
+      # removed by stop(), without deadlocking recipient Established handlers.
+      await session.waitUntilEstablished()
+    # Do not await waitUntilEstablished() for an existing initiator session:
+    # Chronos cannot distinguish a re-entrant connect/dial inside an
+    # Established handler from a concurrent external caller, so awaiting here
+    # would deadlock the callback. Matching base behavior, concurrent callers
+    # may therefore receive an established initiator session while its
+    # Established handlers are still running.
+    if not self.isLiveEstablishedSession(session):
       return err("MixTransport session closed while connecting")
     await self.publishSessionEvent(session, SessionEventKind.Established)
+
+  if not self.isLiveEstablishedSession(session):
+    return err("MixTransport session closed while connecting")
 
   ok(session)
 
@@ -1726,7 +1751,7 @@ proc dial*(
 proc disconnect*(
     self: MixTransport, session: TransportSession
 ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
-  if not self.started:
+  if not self.started or self.stopping:
     return err("MixTransport is not started")
   if self.sessions.get(session.sessionId).get(nil) != session:
     return err("session is not registered by this transport")
@@ -1763,6 +1788,8 @@ proc resetSession*(
 proc start*(
     self: MixTransport
 ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
+  while not self.stopFuture.isNil:
+    await self.stopFuture.join()
   if self.started:
     return ok()
 
@@ -1786,46 +1813,56 @@ proc start*(
   self.started = true
   ok()
 
+proc runStop(self: MixTransport): Future[void] {.async: (raises: []).} =
+  try:
+    await self.connectAttempts.cancelAll("MixTransport stopped during connection attempt")
+
+    var resetTasks =
+      newSeqOfCap[Future[void].Raising([])](self.pendingResetTasks.len)
+    for task in self.pendingResetTasks.values:
+      resetTasks.add(task)
+    self.pendingResetTasks.clear()
+    for task in resetTasks:
+      await noCancel task.cancelAndWait()
+
+    let sessions = self.sessions.takeSessions()
+    for session in sessions:
+      session.markHandlersAborted()
+      let frame = MixTransportFrame(
+        version: MixTransportVersion,
+        sessionId: session.sessionId,
+        kind: FrameKind.ResetSession,
+      )
+      discard await noCancel self.sendTeardownFrame(session, frame)
+
+    self.mix.unregisterRawSurbReplyHandler()
+    self.mix.unregisterMixDeliveryHandler(MixTransportCodec)
+    var shutdownTasks = newSeqOfCap[Future[void]](sessions.len)
+    for session in sessions:
+      shutdownTasks.add(self.removeAndShutdownSession(session, waitForHandlers = false))
+    if shutdownTasks.len > 0:
+      checkFutures(await noCancel allFinished(shutdownTasks))
+    self.addressDestinations.clear()
+    self.sessionAttemptKeys.clear()
+    self.earlyResetSessions.clear()
+    self.replyCredentials.clear()
+    self.started = false
+    self.cancelClosingHandlers()
+  finally:
+    self.stopping = false
+    self.stopFuture = nil
+
 proc stop*(self: MixTransport): Future[void] {.async: (raises: [CancelledError]).} =
+  if not self.stopFuture.isNil:
+    await self.stopFuture.join()
+    return
   if not self.started:
     return
 
   self.stopping = true
-  defer:
-    self.stopping = false
-
-  await self.connectAttempts.cancelAll("MixTransport stopped during connection attempt")
-
-  var resetTasks =
-    newSeqOfCap[Future[void].Raising([])](self.pendingResetTasks.len)
-  for task in self.pendingResetTasks.values:
-    resetTasks.add(task)
-  self.pendingResetTasks.clear()
-  for task in resetTasks:
-    await noCancel task.cancelAndWait()
-
-  let sessions = self.sessions.takeSessions()
-  for session in sessions:
-    session.markHandlersAborted()
-    let frame = MixTransportFrame(
-      version: MixTransportVersion,
-      sessionId: session.sessionId,
-      kind: FrameKind.ResetSession,
-    )
-    discard await self.sendTeardownFrame(session, frame)
-
-  self.mix.unregisterRawSurbReplyHandler()
-  self.mix.unregisterMixDeliveryHandler(MixTransportCodec)
-  var shutdownTasks = newSeqOfCap[Future[void]](sessions.len)
-  for session in sessions:
-    shutdownTasks.add(self.removeAndShutdownSession(session, waitForHandlers = false))
-  if shutdownTasks.len > 0:
-    checkFutures(await noCancel allFinished(shutdownTasks))
-  self.addressDestinations.clear()
-  self.sessionAttemptKeys.clear()
-  self.earlyResetSessions.clear()
-  self.replyCredentials.clear()
-  self.started = false
-  self.cancelClosingHandlers()
+  let stopTask = self.runStop()
+  if not stopTask.finished:
+    self.stopFuture = stopTask
+  await stopTask.join()
 
 {.pop.}
