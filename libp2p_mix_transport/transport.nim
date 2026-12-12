@@ -1519,6 +1519,13 @@ proc connectInternal(
   traceOutbound(frame)
   connectSendAttempted = true
   (await self.sendToDestination(destination, session.sessionId, payload)).isOkOr:
+    let existing = self.getExisting(destination)
+    if existing.isSome:
+      if existing.get() == session:
+        keepSession = true
+      await existing.get().waitUntilEstablished()
+      if self.isLiveEstablishedSession(existing.get()):
+        return ok(existing.get())
     return err("could not send Connect frame: " & error)
 
   let suppliedCount = frame.surbs.len - DefaultReplySurbRedundancy
