@@ -147,7 +147,7 @@ proc addInitiatorSession*(
   if sessionId.len > MaxSessionIdBytes:
     return err("sessionId is too long")
   if store.byDestination.hasKey(destination):
-    return err("destination already has a session")
+    return err("destination already has an established session")
   if store.bySessionId.hasKey(sessionId):
     return err("sessionId is already registered")
 
@@ -170,7 +170,6 @@ proc addInitiatorSession*(
     nextOutboundStreamId: Opt.some(StreamId(1)),
   )
   store.bySessionId[sessionId] = session
-  store.byDestination[destination] = session
   ok(session)
 
 proc addRecipientSession*(
@@ -204,11 +203,29 @@ proc addRecipientSession*(
   store.bySessionId[sessionId] = session
   ok(session)
 
-proc establish*(session: TransportSession) =
+proc notifyEstablished*(session: TransportSession) =
+  session.established.fire()
+
+proc establish*(
+    store: SessionStore, session: TransportSession, notify = true
+): Result[void, string] =
+  if store.get(session.sessionId).get(nil) != session:
+    return err("session is not registered")
+  if session.state != SessionState.Pending:
+    return err("session is not pending")
+  if session.role == SessionRole.Initiator:
+    let destination = session.destination.valueOr:
+      return err("initiator session has no destination")
+    if store.byDestination.hasKey(destination):
+      return err("destination already has an established session")
+    store.byDestination[destination] = session
+
   trace "session established successfully",
     sessionId = session.sessionId, role = session.role
   session.state = SessionState.Established
-  session.established.fire()
+  if notify:
+    session.established.fire()
+  ok()
 
 proc waitUntilEstablished*(
     session: TransportSession
@@ -731,7 +748,10 @@ proc remove*(store: SessionStore, sessionId: PeerId): Opt[TransportSession] =
 
   store.bySessionId.del(sessionId)
   if session.destination.isSome:
-    store.byDestination.del(session.destination.get())
+    let destination = session.destination.get()
+    store.byDestination.withValue(destination, current):
+      if current[] == session:
+        store.byDestination.del(destination)
   Opt.some(session)
 
 proc clear*(store: SessionStore) =

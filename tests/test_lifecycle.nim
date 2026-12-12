@@ -87,6 +87,12 @@ suite "MixTransport lifecycle":
         DefaultSurbReplenishmentLowWatermark
       configuredTransport.surbReplenishmentLowWatermark == 4
 
+  test "concurrent connects per destination use a configurable positive bound":
+    let mix = createMixProtocol()
+    discard newMixTransport(mix, maxConcurrentConnectsPerDestination = 2)
+    expect AssertionDefect:
+      discard newMixTransport(mix, maxConcurrentConnectsPerDestination = 0)
+
   test "start and stop own the Mix plug-in registrations":
     let
       mix = createMixProtocol()

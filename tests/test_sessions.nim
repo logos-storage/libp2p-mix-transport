@@ -23,7 +23,16 @@ proc establishedSession(role: SessionRole): TransportSession =
       store.addInitiatorSession(randomPeerId(rng), randomPeerId(rng)).get()
     else:
       store.addRecipientSession(randomPeerId(rng)).get()
-  result.establish()
+  store.establish(result).expect("could not establish test session")
+
+# Session establishment must go through SessionStore so initiator destination
+# slots cannot be bypassed.
+static:
+  doAssert not compiles(
+    block:
+      var s: TransportSession
+      s.establish()
+  )
 
 func remoteStreamId(role: SessionRole, position: int): StreamId =
   StreamId(position * 2 + (if role == SessionRole.Initiator: 2 else: 1))
@@ -115,10 +124,12 @@ suite "MixTransport sessions":
       session.destination == Opt.some(destination)
       session.peerId == destination
       store.get(sessionId).get() == session
-      store.getByDestination(destination).get() == session
+      store.getByDestination(destination).isNone
 
-    session.establish()
-    check session.state == SessionState.Established
+    store.establish(session).expect("could not establish initiator session")
+    check:
+      session.state == SessionState.Established
+      store.getByDestination(destination).get() == session
 
   test "recipient sessions expose only the initiator pseudonym":
     let
@@ -392,22 +403,43 @@ suite "MixTransport sessions":
       session.pendingSurbSupplyCount == 0
       session.earliestSurbSupplyRetransmission().isNone
 
-  test "duplicate indexes are rejected without replacing existing sessions":
+  test "multiple pending initiator sessions may coexist until one establishes":
     let
       rng = newRng()
       store = newSessionStore()
       destination = randomPeerId(rng)
-      sessionId = randomPeerId(rng)
-      original = store.addInitiatorSession(destination, sessionId).expect(
-          "could not add original session"
+      firstId = randomPeerId(rng)
+      secondId = randomPeerId(rng)
+      first = store.addInitiatorSession(destination, firstId).expect(
+          "could not add first pending initiator session"
+        )
+      second = store.addInitiatorSession(destination, secondId).expect(
+          "could not add second pending initiator session"
         )
 
     check:
+      store.addInitiatorSession(destination, firstId).isErr
+      store.addRecipientSession(firstId).isErr
+      store.len == 2
+      store.get(firstId).get() == first
+      store.get(secondId).get() == second
+      store.getByDestination(destination).isNone
+
+    store.establish(first).expect("could not establish winning initiator session")
+    check:
+      first.state == SessionState.Established
+      store.getByDestination(destination).get() == first
+      store.establish(second).isErr
+      second.state == SessionState.Pending
       store.addInitiatorSession(destination, randomPeerId(rng)).isErr
-      store.addRecipientSession(sessionId).isErr
+      store.getByDestination(destination).get() == first
+
+    # Removing a pending loser must leave the established destination slot intact.
+    check store.remove(secondId).get() == second
+    check:
       store.len == 1
-      store.get(sessionId).get() == original
-      store.getByDestination(destination).get() == original
+      store.get(secondId).isNone
+      store.getByDestination(destination).get() == first
 
   test "removing an initiator session clears both indexes":
     let
@@ -418,6 +450,7 @@ suite "MixTransport sessions":
       session = store.addInitiatorSession(destination, sessionId).expect(
           "could not add initiator session"
         )
+    store.establish(session).expect("could not establish initiator session")
 
     check store.remove(sessionId).get() == session
     check:
@@ -433,7 +466,7 @@ suite "MixTransport sessions":
       session = store.addRecipientSession(randomPeerId(rng)).expect(
           "could not add recipient session"
         )
-    session.establish()
+    store.establish(session).expect("could not establish recipient session")
     let
       firstStream =
         session.addInboundStream(1, "/test/1").expect("could not add first stream")
@@ -465,6 +498,7 @@ suite "MixTransport sessions":
       recipientSession = store.addRecipientSession(randomPeerId(rng)).expect(
           "could not add recipient session"
         )
+    store.establish(initiatorSession).expect("could not establish initiator session")
 
     let sessions = store.takeSessions()
 
