@@ -26,8 +26,6 @@ type
     attempts: Table[K, ConnectAttempt[T]]
     groups: Table[G, HashSet[K]]
     maxAttemptsPerGroup: int
-    cancelAllGeneration: uint64
-    lastCancelAllReason: string
 
 proc newConnectAttemptCoordinator*[K, G, T](
     maxAttemptsPerGroup = 0
@@ -190,19 +188,8 @@ proc connect*[K, G, T](
 ): Future[Result[tuple[connection: T, existing: bool], string]] {.
     async: (raises: [CancelledError])
 .} =
-  var
-    hasStartGeneration = false
-    startGeneration = 0'u64
   while true:
     await coordinator.lock.acquire()
-
-    if not hasStartGeneration:
-      startGeneration = coordinator.cancelAllGeneration
-      hasStartGeneration = true
-    elif coordinator.cancelAllGeneration != startGeneration:
-      let reason = coordinator.lastCancelAllReason
-      coordinator.releaseLock()
-      return err(reason)
 
     let existing = getExisting(group)
     if existing.isSome:
@@ -271,8 +258,6 @@ proc cancelAll*[K, G, T](
   await noCancel coordinator.lock.acquire()
   var attempts: seq[ConnectAttempt[T]]
   try:
-    inc coordinator.cancelAllGeneration
-    coordinator.lastCancelAllReason = reason
     attempts = newSeqOfCap[ConnectAttempt[T]](coordinator.attempts.len)
     for attempt in coordinator.attempts.values:
       attempt.cancellationReason = reason
