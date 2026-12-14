@@ -89,7 +89,8 @@ type
     connectTimeout: Duration
     streamOpenTimeout: Duration
     streamCloseTimeout: Duration
-    connectAttempts: ConnectAttemptCoordinator[ConnectAttemptKey, PeerId, TransportSession]
+    connectAttempts:
+      ConnectAttemptCoordinator[ConnectAttemptKey, PeerId, TransportSession]
     dataRetransmissionTimeout: Duration
     surbSupplyRetransmissionTimeout: Duration
     reverseActivityTimeout: Duration
@@ -137,21 +138,15 @@ proc startSurbSupplier(
 ) {.gcsafe, raises: [].}
 
 proc scheduleBestEffortReset(
-  self: MixTransport,
-  destination: PeerId,
-  sessionId: PeerId,
-  destInfo: Opt[MixPubInfo],
+  self: MixTransport, destination: PeerId, sessionId: PeerId, destInfo: Opt[MixPubInfo]
 ) {.gcsafe, raises: [].}
 
 proc discardDuplicateInitiatorSession(
   self: MixTransport, session: TransportSession
 ): Future[void] {.async: (raises: [CancelledError]).}
 
-proc isLiveEstablishedSession(
-    self: MixTransport, session: TransportSession
-): bool =
-  self.started and
-    session.state == SessionState.Established and
+proc isLiveEstablishedSession(self: MixTransport, session: TransportSession): bool =
+  self.started and session.state == SessionState.Established and
     self.sessions.get(session.sessionId).get(nil) == session
 
 proc addSessionEventHandler*(
@@ -265,9 +260,7 @@ proc startCloseTimer(
   self: MixTransport, session: TransportSession, stream: TransportStream
 ) {.gcsafe.}
 
-proc sessionAttemptKey(
-    self: MixTransport, sessionId: PeerId
-): Opt[ConnectAttemptKey] =
+proc sessionAttemptKey(self: MixTransport, sessionId: PeerId): Opt[ConnectAttemptKey] =
   self.sessionAttemptKeys.withValue(sessionId, key):
     return Opt.some(key[])
   Opt.none(ConnectAttemptKey)
@@ -350,7 +343,9 @@ proc handleReplyFrame(
     await self.publishSessionEvent(session, SessionEventKind.Established)
     if session.destination.isSome and self.isLiveEstablishedSession(session):
       await noCancel self.connectAttempts.supersedeGroup(
-        session.destination.get(), Result[TransportSession, string].ok(session), excludeKey
+        session.destination.get(),
+        Result[TransportSession, string].ok(session),
+        excludeKey,
       )
   of FrameKind.StreamAck, FrameKind.StreamReject:
     if session.state != SessionState.Established:
@@ -448,9 +443,7 @@ proc sendBestEffortReset(
   if not self.started:
     return
   let frame = MixTransportFrame(
-    version: MixTransportVersion,
-    sessionId: sessionId,
-    kind: FrameKind.ResetSession,
+    version: MixTransportVersion, sessionId: sessionId, kind: FrameKind.ResetSession
   )
   let payload = frame.encode().valueOr:
     return
@@ -467,9 +460,9 @@ proc runTrackedBestEffortReset(
   defer:
     self.pendingResetTasks.del(taskId)
   try:
-    discard await self
-      .sendBestEffortReset(destination, sessionId, destInfo)
-      .withTimeout(self.connectTimeout)
+    discard await self.sendBestEffortReset(destination, sessionId, destInfo).withTimeout(
+      self.connectTimeout
+    )
   except CancelledError:
     discard
 
@@ -1575,9 +1568,8 @@ proc connect*(
     if poolInfo.isSome:
       candidateKeys.add(mixCandidateKey(poolInfo.get()))
 
-  let attemptKey = ConnectAttemptKey(
-    destination: destination, candidates: move(candidateKeys)
-  )
+  let attemptKey =
+    ConnectAttemptKey(destination: destination, candidates: move(candidateKeys))
 
   let withMixInfo: ConnectOperation[ConnectAttemptKey, TransportSession] = proc(
       key: ConnectAttemptKey
@@ -1801,8 +1793,7 @@ proc stop*(self: MixTransport): Future[void] {.async: (raises: [CancelledError])
   self.started = false
   await self.connectAttempts.cancelAll("MixTransport stopped during connection attempt")
 
-  var resetTasks =
-    newSeqOfCap[Future[void].Raising([])](self.pendingResetTasks.len)
+  var resetTasks = newSeqOfCap[Future[void].Raising([])](self.pendingResetTasks.len)
   for task in self.pendingResetTasks.values:
     resetTasks.add(task)
   self.pendingResetTasks.clear()
