@@ -41,7 +41,7 @@ type
   ): Future[Result[void, string]].Raising([CancelledError]) {.gcsafe, raises: [].}
 
   DestinationSender = proc(
-    destination: PeerId, info: Opt[MixPubInfo], payload: sink seq[byte]
+    destination: PeerId, destInfo: Opt[MixPubInfo], payload: sink seq[byte]
   ): Future[Result[void, string]].Raising([CancelledError]) {.gcsafe, raises: [].}
 
   SessionEventKind* {.pure.} = enum
@@ -112,11 +112,11 @@ func hash(key: ConnectAttemptKey): Hash =
   h = h !& hash(key.candidates)
   !$h
 
-func mixCandidateKey(info: MixPubInfo): MixCandidateKey =
+func mixCandidateKey(mixInfo: MixPubInfo): MixCandidateKey =
   MixCandidateKey(
-    multiAddr: info.multiAddr.data.buffer,
-    libp2pPubKey: info.libp2pPubKey.getBytes(),
-    mixPubKey: info.mixPubKey.fieldElementToBytes(),
+    multiAddr: mixInfo.multiAddr.data.buffer,
+    libp2pPubKey: mixInfo.libp2pPubKey.getBytes(),
+    mixPubKey: mixInfo.mixPubKey.fieldElementToBytes(),
   )
 
 type PreparedReplySurbs = object
@@ -140,7 +140,7 @@ proc scheduleBestEffortReset(
   self: MixTransport,
   destination: PeerId,
   sessionId: PeerId,
-  info: Opt[MixPubInfo],
+  destInfo: Opt[MixPubInfo],
 ) {.gcsafe, raises: [].}
 
 proc discardDuplicateInitiatorSession(
@@ -430,8 +430,8 @@ proc waitForReplySurbs(
   ok()
 
 proc destinationInfo(self: MixTransport, sessionId: PeerId): Opt[MixPubInfo] =
-  self.addressDestinations.withValue(sessionId, info):
-    return Opt.some(info[])
+  self.addressDestinations.withValue(sessionId, destInfo):
+    return Opt.some(destInfo[])
   Opt.none(MixPubInfo)
 
 proc sendToDestination(
@@ -443,7 +443,7 @@ proc sendBestEffortReset(
     self: MixTransport,
     destination: PeerId,
     sessionId: PeerId,
-    info: Opt[MixPubInfo],
+    destInfo: Opt[MixPubInfo],
 ): Future[void] {.async: (raises: [CancelledError]).} =
   if not self.started:
     return
@@ -455,20 +455,20 @@ proc sendBestEffortReset(
   let payload = frame.encode().valueOr:
     return
   traceOutbound(frame)
-  discard await self.destinationSender(destination, info, payload)
+  discard await self.destinationSender(destination, destInfo, payload)
 
 proc runTrackedBestEffortReset(
     self: MixTransport,
     taskId: uint64,
     destination: PeerId,
     sessionId: PeerId,
-    info: Opt[MixPubInfo],
+    destInfo: Opt[MixPubInfo],
 ) {.async: (raises: []).} =
   defer:
     self.pendingResetTasks.del(taskId)
   try:
     discard await self
-      .sendBestEffortReset(destination, sessionId, info)
+      .sendBestEffortReset(destination, sessionId, destInfo)
       .withTimeout(self.connectTimeout)
   except CancelledError:
     discard
@@ -477,14 +477,14 @@ proc scheduleBestEffortReset(
     self: MixTransport,
     destination: PeerId,
     sessionId: PeerId,
-    info: Opt[MixPubInfo],
+    destInfo: Opt[MixPubInfo],
 ) {.gcsafe, raises: [].} =
   if not self.started:
     return
   inc self.nextResetTaskId
   let
     taskId = self.nextResetTaskId
-    task = self.runTrackedBestEffortReset(taskId, destination, sessionId, info)
+    task = self.runTrackedBestEffortReset(taskId, destination, sessionId, destInfo)
   if not task.finished:
     self.pendingResetTasks[taskId] = task
 
@@ -494,7 +494,7 @@ proc discardDuplicateInitiatorSession(
   let
     sessionId = session.sessionId
     destination = session.destination
-    info = self.destinationInfo(sessionId)
+    destInfo = self.destinationInfo(sessionId)
 
   self.addressDestinations.del(sessionId)
   self.sessionAttemptKeys.del(sessionId)
@@ -503,7 +503,7 @@ proc discardDuplicateInitiatorSession(
   await noCancel session.shutdown(waitForHandlers = false)
 
   if destination.isSome:
-    self.scheduleBestEffortReset(destination.get(), sessionId, info)
+    self.scheduleBestEffortReset(destination.get(), sessionId, destInfo)
 
 proc sendStreamFrame(
     self: MixTransport, session: TransportSession, frame: MixTransportFrame
@@ -1186,10 +1186,10 @@ proc newMixTransport*(
     mix.sendWithSurb(move(surb), move(payload))
 
   let destinationSender: DestinationSender = proc(
-      destination: PeerId, info: Opt[MixPubInfo], payload: sink seq[byte]
+      destination: PeerId, destInfo: Opt[MixPubInfo], payload: sink seq[byte]
   ): Future[Result[void, string]] {.async: (raw: true, raises: [CancelledError]).} =
-    if info.isSome:
-      return mix.send(info.get(), MixTransportCodec, move(payload))
+    if destInfo.isSome:
+      return mix.send(destInfo.get(), MixTransportCodec, move(payload))
     mix.send(MixDestination.exitNode(destination), MixTransportCodec, move(payload))
 
   MixTransport(
@@ -1467,7 +1467,7 @@ proc connectInternal(
     self: MixTransport,
     destination: PeerId,
     attemptKey: ConnectAttemptKey,
-    info: Opt[MixPubInfo] = Opt.none(MixPubInfo),
+    destInfo: Opt[MixPubInfo] = Opt.none(MixPubInfo),
 ): Future[Result[TransportSession, string]] {.async: (raises: [CancelledError]).} =
   if not self.started:
     return err("MixTransport is not started")
@@ -1480,8 +1480,8 @@ proc connectInternal(
     return err(error)
 
   self.sessionAttemptKeys[sessionId] = attemptKey
-  if info.isSome:
-    self.addressDestinations[sessionId] = info.get()
+  if destInfo.isSome:
+    self.addressDestinations[sessionId] = destInfo.get()
 
   var connectSendAttempted = false
   defer:
@@ -1501,7 +1501,7 @@ proc connectInternal(
           if winner.isSome:
             self.destinationInfo(winner.get().sessionId)
           else:
-            info
+            destInfo
         self.scheduleBestEffortReset(destination, sessionId, resetInfo)
 
   let frame = self.createConnectFrame(destination, session).valueOr:

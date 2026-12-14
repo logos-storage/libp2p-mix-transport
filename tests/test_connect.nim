@@ -2012,7 +2012,7 @@ suite "MixTransport concurrent address connect":
         await f.stop()
 
       f.initiator.destinationSender = proc(
-          destination: PeerId, info: Opt[MixPubInfo], payload: sink seq[byte]
+          destination: PeerId, destInfo: Opt[MixPubInfo], payload: sink seq[byte]
       ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
         let frame = MixTransportFrame.decode(payload).expect("decode outbound frame")
         if frame.kind == FrameKind.ResetSession and resetSessionIds.len == 0:
@@ -2023,7 +2023,7 @@ suite "MixTransport concurrent address connect":
           except CancelledError as exc:
             resetCancelled = true
             raise exc
-        await originalDestSender(destination, info, move(payload))
+        await originalDestSender(destination, destInfo, move(payload))
 
       let
         goodAddr = goodMixAddress(f.recipientMix)
@@ -2152,17 +2152,17 @@ suite "MixTransport concurrent address connect":
 
       var resetCount = 0
       f.initiator.destinationSender = proc(
-          destination: PeerId, info: Opt[MixPubInfo], payload: sink seq[byte]
+          destination: PeerId, destInfo: Opt[MixPubInfo], payload: sink seq[byte]
       ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
         let frame = MixTransportFrame.decode(payload).expect("decode outbound")
         if frame.kind == FrameKind.ResetSession:
           inc resetCount
-        if frame.kind == FrameKind.Connect and info.isSome and
-            info.get().mixPubKey != goodInfo.mixPubKey:
+        if frame.kind == FrameKind.Connect and destInfo.isSome and
+            destInfo.get().mixPubKey != goodInfo.mixPubKey:
           badSendEntered.fire()
           await failBadSend.wait()
           return err("injected send failure")
-        await originalDestSender(destination, info, move(payload))
+        await originalDestSender(destination, destInfo, move(payload))
 
       let badCall = f.initiator.connect(f.destination, @[badAddr])
       require await badSendEntered.wait().withTimeout(TestOperationTimeout)
