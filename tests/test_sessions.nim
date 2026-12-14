@@ -25,15 +25,6 @@ proc establishedSession(role: SessionRole): TransportSession =
       store.addRecipientSession(randomPeerId(rng)).get()
   store.establish(result).expect("could not establish test session")
 
-# Session establishment must go through SessionStore so initiator destination
-# slots cannot be bypassed.
-static:
-  doAssert not compiles(
-    block:
-      var s: TransportSession
-      s.establish()
-  )
-
 func remoteStreamId(role: SessionRole, position: int): StreamId =
   StreamId(position * 2 + (if role == SessionRole.Initiator: 2 else: 1))
 

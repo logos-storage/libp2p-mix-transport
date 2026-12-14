@@ -1497,9 +1497,12 @@ proc connectInternal(
         await noCancel session.shutdown(waitForHandlers = false)
       if removed.isSome and connectSendAttempted and self.started:
         let winner = self.getExisting(destination)
-        if winner.isSome:
-          let winnerInfo = self.destinationInfo(winner.get().sessionId)
-          self.scheduleBestEffortReset(destination, sessionId, winnerInfo)
+        let resetInfo =
+          if winner.isSome:
+            self.destinationInfo(winner.get().sessionId)
+          else:
+            info
+        self.scheduleBestEffortReset(destination, sessionId, resetInfo)
 
   let frame = self.createConnectFrame(destination, session).valueOr:
     return err(error)
@@ -1509,6 +1512,7 @@ proc connectInternal(
   traceOutbound(frame)
   connectSendAttempted = true
   (await self.sendToDestination(destination, session.sessionId, payload)).isOkOr:
+    connectSendAttempted = false
     let existing = await self.awaitExistingSession(destination)
     if existing.isSome:
       return ok(existing.get())

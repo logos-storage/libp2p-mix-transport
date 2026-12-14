@@ -1890,6 +1890,64 @@ suite "MixTransport concurrent address connect":
 
     waitFor run()
 
+  test "pre-winner cancellation of concurrent attempt resets recipient session":
+    proc run() {.async: (handleException: true).} =
+      let
+        bothAccepted = newAsyncEvent()
+        releaseAcks = newAsyncEvent()
+        f = await startConcurrentFixture(dualRecipient = true)
+      defer:
+        releaseAcks.fire()
+        await f.stop()
+
+      var
+        firstInfo = f.recipientMix.mixNodeInfo.toMixPubInfo()
+        secondInfo = firstInfo
+      firstInfo.multiAddr = f.recipientMix.switch.peerInfo.addrs[0]
+      secondInfo.multiAddr = f.recipientMix.switch.peerInfo.addrs[1]
+      let
+        goodAddr1 = firstInfo.toMixAddress().expect("first mix address")
+        goodAddr2 = secondInfo.toMixAddress().expect("second mix address")
+        originalSurbSender = f.recipient.surbSender
+
+      # Hold both ConnectAck replies until both Connects reach recipient and call1 cancels.
+      f.recipient.surbSender = proc(
+          surb: sink SURB, payload: sink seq[byte]
+      ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
+        let frame = MixTransportFrame.decode(payload).expect("decode reply")
+        if frame.kind == FrameKind.ConnectAck:
+          if f.recipient.sessions.len >= 2:
+            bothAccepted.fire()
+          await releaseAcks.wait()
+        await originalSurbSender(move(surb), move(payload))
+
+      let
+        call1 = f.initiator.connect(f.destination, @[goodAddr1])
+        call2 = f.initiator.connect(f.destination, @[goodAddr2])
+      require await bothAccepted.wait().withTimeout(TestOperationTimeout)
+
+      # Cancel call1 before either ConnectAck is released (winner.isNone).
+      await call1.cancelAndWait()
+      require await waitUntil(
+        proc(): bool =
+          f.initiator.sessions.len == 1 and f.recipient.sessions.len == 1,
+        TestOperationTimeout,
+      )
+
+      releaseAcks.fire()
+      let winner = (await call2.wait(TestOperationTimeout)).expect(
+        "remaining concurrent connect should succeed"
+      )
+      check:
+        call1.cancelled
+        winner.state == SessionState.Established
+        f.initiator.sessions.len == 1
+        f.initiator.connectAttempts.activeAttemptCount == 0
+        f.recipient.sessions.len == 1
+        f.recipient.sessions.get(winner.sessionId).isSome
+
+    waitFor run()
+
   test "connect timeout during suspending Established handler preserves and returns winner":
     proc run() {.async: (handleException: true).} =
       let
@@ -2092,10 +2150,13 @@ suite "MixTransport concurrent address connect":
         badAddr = makeBadMixAddress(f.recipientMix)
         originalDestSender = f.initiator.destinationSender
 
+      var resetCount = 0
       f.initiator.destinationSender = proc(
           destination: PeerId, info: Opt[MixPubInfo], payload: sink seq[byte]
       ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
         let frame = MixTransportFrame.decode(payload).expect("decode outbound")
+        if frame.kind == FrameKind.ResetSession:
+          inc resetCount
         if frame.kind == FrameKind.Connect and info.isSome and
             info.get().mixPubKey != goodInfo.mixPubKey:
           badSendEntered.fire()
@@ -2125,5 +2186,6 @@ suite "MixTransport concurrent address connect":
         goodSession.state == SessionState.Established
         f.initiator.sessions.len == 1
         f.initiator.connectAttempts.activeAttemptCount == 0
+        resetCount == 0
 
     waitFor run()
