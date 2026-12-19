@@ -33,10 +33,11 @@ proc checkCopies(kind: FrameKind, cancel = false) {.async.} =
     finally:
       dec active
 
-  let session = newSessionStore()
+  let store = newSessionStore()
+  let session = store
     .addRecipientSession(PeerId.random(newRng()).expect("could not create session ID"))
     .expect("could not create recipient session")
-  session.establish()
+  store.establish(session).expect("could not establish recipient session")
   session.initializeSurbSupply().expect("could not initialize SURB supply")
   session.addReceivedSurbs(newSeq[SURB](4)).expect("could not add reply SURBs")
   var frame = MixTransportFrame(
