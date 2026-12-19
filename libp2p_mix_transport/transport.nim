@@ -99,6 +99,7 @@ type
     surbReplenishmentLowWatermark: int
     dataRetransmissionsEnabled: bool
     started: bool
+    stopping: bool
 
 func hash(candidate: MixCandidateKey): Hash =
   var h: Hash = 0
@@ -1478,24 +1479,22 @@ proc connectInternal(
 
   var connectSendAttempted = false
   defer:
-    self.sessionAttemptKeys.del(sessionId)
-    if not (
-      session.state == SessionState.Established and
-      self.sessions.get(sessionId).get(nil) == session
-    ):
-      self.addressDestinations.del(sessionId)
-      let removed = self.sessions.remove(sessionId)
-      discard self.replyCredentials.removeSession(sessionId)
-      if removed.isSome and session.state != SessionState.Closed:
-        await noCancel session.shutdown(waitForHandlers = false)
-      if removed.isSome and connectSendAttempted and self.started:
-        let winner = self.getExisting(destination)
-        let resetInfo =
-          if winner.isSome:
-            self.destinationInfo(winner.get().sessionId)
-          else:
-            destInfo
-        self.scheduleBestEffortReset(destination, sessionId, resetInfo)
+    if self.sessions.get(sessionId).get(nil) == session:
+      self.sessionAttemptKeys.del(sessionId)
+      if session.state != SessionState.Established:
+        self.addressDestinations.del(sessionId)
+        let removed = self.sessions.remove(sessionId)
+        discard self.replyCredentials.removeSession(sessionId)
+        if removed.isSome and session.state != SessionState.Closed:
+          await noCancel session.shutdown(waitForHandlers = false)
+        if removed.isSome and connectSendAttempted and self.started:
+          let winner = self.getExisting(destination)
+          let resetInfo =
+            if winner.isSome:
+              self.destinationInfo(winner.get().sessionId)
+            else:
+              destInfo
+          self.scheduleBestEffortReset(destination, sessionId, resetInfo)
 
   let frame = self.createConnectFrame(destination, session).valueOr:
     return err(error)
@@ -1763,6 +1762,8 @@ proc resetSession*(
 proc start*(
     self: MixTransport
 ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
+  if self.stopping:
+    return err("MixTransport is stopping")
   if self.started:
     return ok()
 
@@ -1787,10 +1788,13 @@ proc start*(
   ok()
 
 proc stop*(self: MixTransport): Future[void] {.async: (raises: [CancelledError]).} =
-  if not self.started:
+  if not self.started or self.stopping:
     return
 
   self.started = false
+  self.stopping = true
+  defer:
+    self.stopping = false
   await self.connectAttempts.cancelAll("MixTransport stopped during connection attempt")
 
   var resetTasks = newSeqOfCap[Future[void].Raising([])](self.pendingResetTasks.len)
